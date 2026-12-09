@@ -157,6 +157,7 @@ sudo /opt/open-webui/install.sh status       # وضعیت، پورت، سلام�
 sudo /opt/open-webui/install.sh logs         # لاگ زنده
 sudo /opt/open-webui/install.sh backup       # بکاپ فشرده در /var/backups/open-webui
 sudo /opt/open-webui/install.sh upgrade      # بکاپ + pull + ری‌استارت
+sudo /opt/open-webui/install.sh upgrade --tag v0.15.0   # رفتن به نسخه‌ی مشخص
 sudo /opt/open-webui/install.sh restore /var/backups/open-webui/open-webui-20261209-030000.tar.gz
 sudo /opt/open-webui/install.sh lock-signup  # بستن ثبت‌نام
 sudo /opt/open-webui/install.sh uninstall    # حذف سرویس‌ها (داده‌ها می‌مانند)
@@ -183,7 +184,7 @@ sudo crontab -e
 | هر چند ثانیه «Connecting…» / قطع‌وصل | هدرهای WebSocket منتقل نمی‌شوند | `Upgrade`/`Connection` در لوکیشن پروکسی؛ در کانفیگ تولیدی ما تنظیم شده |
 | آپلود فایل بزرگ fail می‌شود | `client_max_body_size` کوچک | در Nginx/بائوتا روی `512m` بگذارید |
 | لیست مدل‌ها خالی است | آدرس Ollama غلط | داکر + Ollama روی هاست: `http://host.docker.internal:11434`؛ Ollama داخل استک: `http://ollama:11434` |
-| `pull access denied` یا timeout | دسترسی به ghcr.io/Docker Hub | بخش آینه‌ها؛ یا `--image openwebui/open-webui:main` |
+| `pull access denied` یا timeout | دسترسی به ghcr.io/Docker Hub | بخش آینه‌ها؛ یا `--image openwebui/open-webui:main` (اسکریپت خودش هم پس از شکست تگ دقیق، `main`/`latest` را امتحان می‌کند) |
 | کندی/فریز با RAG | رم کم برای ایمبدینگ | پلن ۴GB به بالا، یا `--with-postgres` + ایمبدینگ سبک‌تر |
 | `database is locked` در SQLite | چند کاربر همزمان | مهاجرت به Postgres: `--with-postgres` (نصب تازه) یا تنظیم `DATABASE_URL` و بازگردانی بکاپ |
 | خطای صدور گواهی SSL | DNS به سرور اشاره نمی‌کند یا ۸۰ بسته است | `dig +short ai.example.com`، باز بودن ۸۰، و تکرار `certbot --nginx -d ...` |

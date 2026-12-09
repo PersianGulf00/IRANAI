@@ -451,27 +451,43 @@ alternate_image() {
 
 # Prints ONLY the resolved image reference on stdout; logs go to stderr.
 pull_image() {
-	local img="$1" alt
-	step "Container image" >&2
-	info "Pulling $img" >&2
-	if [ "$DRY_RUN" = 1 ]; then
-		printf '     [dry-run] docker pull %s\n' "$img" >&2
-		printf '%s' "$img"
-		return 0
-	fi
-	if docker pull "$img" >/dev/null 2>&1; then
-		ok "pulled $img" >&2
-		printf '%s' "$img"
-		return 0
-	fi
+	local primary alt img rolling tried=""
+	primary="$(compose_image)"
 	alt="$(alternate_image)"
-	warn "ghcr.io pull failed — trying Docker Hub: $alt" >&2
-	if docker pull "$alt" >/dev/null 2>&1; then
-		ok "pulled $alt" >&2
-		printf '%s' "$alt"
-		return 0
+	step "Container image" >&2
+	for img in "$primary" "$alt"; do
+		if [ "$img" != "$primary" ]; then info "Fallback registry: $img" >&2; fi
+		info "Pulling $img" >&2
+		if [ "$DRY_RUN" = 1 ]; then
+			printf '     [dry-run] docker pull %s\n' "$img" >&2
+			printf '%s' "$img"
+			return 0
+		fi
+		if docker pull "$img" >/dev/null 2>&1; then
+			ok "pulled $img" >&2
+			printf '%s' "$img"
+			return 0
+		fi
+		tried="$tried $img"
+	done
+
+	if [ "$DRY_RUN" != 1 ]; then
+		if [ "$GPU" = 1 ]; then rolling="ghcr.io/open-webui/open-webui:cuda"
+		else rolling="ghcr.io/open-webui/open-webui:main"; fi
+		warn "Pinned tag unavailable ($tried) — trying rolling tag $rolling" >&2
+		if docker pull "$rolling" >/dev/null 2>&1; then
+			ok "pulled $rolling (rolling tag)" >&2
+			printf '%s' "$rolling"
+			return 0
+		fi
+		rolling="openwebui/open-webui:latest"
+		if docker pull "$rolling" >/dev/null 2>&1; then
+			ok "pulled $rolling (rolling tag)" >&2
+			printf '%s' "$rolling"
+			return 0
+		fi
 	fi
-	die "Could not pull the image. Try: --registry-mirror https://docker.arvancloud.ir --image openwebui/open-webui:main"
+	die "Could not pull any image. In restricted networks try: --registry-mirror https://docker.arvancloud.ir --image openwebui/open-webui:main"
 }
 
 write_runtime_envs() {
@@ -1055,7 +1071,13 @@ cmd_upgrade() {
 	info "Backup before upgrade"
 	cmd_backup
 	step "Upgrading"
-	docker pull "$(compose_image)" >/dev/null 2>&1 || warn "Pull failed for $(compose_image); keeping the current image."
+	local target
+	if [ -n "$USER_IMAGE" ]; then target="$USER_IMAGE"; else target="$(compose_image)"; fi
+	if [ -f "$COMPOSE_FILE" ]; then
+		sed -i "0,/^    image: .*/s|^    image: .*|    image: $target|" "$COMPOSE_FILE"
+		ok "compose image -> $target"
+	fi
+	docker pull "$target" >/dev/null 2>&1 || warn "Pull failed for $target; keeping the current image."
 	compose pull
 	compose up -d
 	wait_health && ok "Upgrade finished"
