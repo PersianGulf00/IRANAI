@@ -1,0 +1,81 @@
+name: deploy-scripts
+
+on:
+  push:
+    paths:
+      - 'deploy/**'
+      - '.github/workflows/deploy-check.yml'
+  pull_request:
+    paths:
+      - 'deploy/**'
+      - '.github/workflows/deploy-check.yml'
+  workflow_dispatch:
+
+jobs:
+  install-script:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Bash syntax
+        run: bash -n deploy/install.sh
+
+      - name: ShellCheck
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -y && sudo apt-get install -y shellcheck
+          fi
+          shellcheck -S warning deploy/install.sh
+
+      - name: Dry-run — docker + postgres + redis + ollama + tls
+        run: |
+          bash deploy/install.sh --dry-run -y --force \
+            --domain ai.example.com --email ci@example.com \
+            --with-postgres --with-redis --with-ollama --ollama-model qwen2.5:3b
+
+      - name: Validate generated stack
+        run: |
+          python3 - <<'PY'
+          import yaml, pathlib
+          root = pathlib.Path('/tmp/open-webui-dryrun')
+          compose = yaml.safe_load((root / 'opt/open-webui/compose.yaml').read_text())
+          services = set(compose['services'])
+          assert services == {'open-webui', 'ollama', 'postgres', 'redis'}, services
+          env = (root / 'opt/open-webui/.env').read_text()
+          for key in ('WEBUI_SECRET_KEY=', 'DATABASE_URL=', 'REDIS_URL=', 'OLLAMA_BASE_URL='):
+              assert key in env, key
+          nginx = (root / 'etc/nginx/conf.d/open-webui.conf').read_text()
+          assert 'proxy_set_header Upgrade $http_upgrade' in nginx
+          assert 'client_max_body_size 512m' in nginx
+          print('docker profile OK:', sorted(services))
+          PY
+
+      - name: Dry-run — baota profile
+        run: bash deploy/install.sh --dry-run -y --force --mode baota --domain ai.example.com
+
+      - name: Validate baota output
+        run: |
+          set -e
+          test -f /tmp/open-webui-dryrun/www/server/panel/vhost/nginx/open-webui.conf
+          grep -q '127.0.0.1:8080' /tmp/open-webui-dryrun/www/server/panel/vhost/nginx/open-webui.conf
+          grep -q '"127.0.0.1:8080:8080"' /tmp/open-webui-dryrun/opt/open-webui/compose.yaml
+          echo "baota profile OK"
+
+      - name: Dry-run — native profile
+        run: bash deploy/install.sh --dry-run -y --force --mode native --domain ai.example.com --email ci@example.com
+
+      - name: Validate native output
+        run: |
+          set -e
+          unit=/tmp/open-webui-dryrun/etc/systemd/system/open-webui.service
+          test -f "$unit"
+          grep -q 'ExecStart=/opt/open-webui/venv/bin/open-webui serve' "$unit"
+          grep -q 'Restart=always' "$unit"
+          echo "native profile OK"
+
+      - name: Ensure no stray artifacts inside the repo
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --porcelain
+            echo "The installer wrote outside /tmp"; exit 1
+          fi
