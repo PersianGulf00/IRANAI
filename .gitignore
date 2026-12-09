@@ -1,0 +1,11 @@
+# دانلودهای موقت از گوگل درایو (زیپ‌های سنگین، داخل گیت نگه داشته نمی‌شوند)
+google_drive/
+
+# سورس Open WebUI 0.14.0 داخل گیت نگه داشته می‌شود (src/open-webui-main/)
+
+# متفرقه
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
