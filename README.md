@@ -15,7 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/PersianGulf00/IRANAI/main/deploy/in
 
 پس از ساخت حساب ادمین، ثبت‌نام را ببندید: `sudo /opt/open-webui/install.sh lock-signup`
 
-امکانات نصب‌کننده: حالت‌های `docker` / `native` / `baota`، HTTPS خودکار (Let's Encrypt)، Ollama همراه با مدل، PostgreSQL + pgvector، Redis، پشتیبانی GPU، آینه‌های شبکه برای ایران، و دستورهای روز دوم (`status`، `logs`، `backup`، `restore`، `upgrade`، `uninstall`).
+امکانات نصب‌کننده: حالت‌های `docker` / `native` / `baota`، HTTPS خودکار (Let's Encrypt)، Ollama همراه با مدل، PostgreSQL + pgvector، Redis، پشتیبانی GPU، آینه‌های شبکه برای ایران، سواپ خودکار روی سرورهای کم‌رم، و دستورهای روز دوم (`status`، `doctor`، `logs`، `backup`، `restore`، `upgrade`، `uninstall`).
 
 📖 راهنمای کامل (سناریوها، بائوتا گام‌به‌گام، Hetzner/Oracle/آروان، عیب‌یابی): [`docs/install-vps.md`](docs/install-vps.md)
 

@@ -57,6 +57,8 @@ HF_MIRROR=0
 SOURCE_DIR=""
 TIMEZONE=""
 LOCK_SIGNUP=0
+SWAP_SIZE="2G"
+NO_SWAP=0
 ASSUME_YES=0
 DRY_RUN=0
 PURGE=0
@@ -150,6 +152,7 @@ COMMANDS
   backup             Compressed backup of data + database
   restore FILE       Restore a backup created by "backup"
   status             Service, port, disk and health information
+  doctor             Diagnose OS, RAM/swap, Docker, ports, DNS — read-only
   logs               Follow the application log
   lock-signup        Disable public sign-up after your admin account exists
   uninstall          Remove services and configs (--purge removes data too)
@@ -175,6 +178,8 @@ FEATURES
   --gpu              NVIDIA GPU support (CUDA image + passthrough)
   --from-source DIR  native mode: install from a local checkout
   --timezone TZ      Timezone (default: host timezone)
+  --swap SIZE        Swapfile size when RAM is low       (default: 2G)
+  --no-swap          Never create a swapfile
 
 NETWORK / IRAN-FRIENDLY
   --registry-mirror URL[,URL]  Docker Hub mirrors (daemon.json)
@@ -195,7 +200,7 @@ USAGE
 parse_args() {
 	while [ $# -gt 0 ]; do
 		case "$1" in
-			install|upgrade|backup|restore|status|logs|uninstall|lock-signup|help) COMMAND="$1" ;;
+			install|upgrade|backup|restore|status|doctor|logs|uninstall|lock-signup|help) COMMAND="$1" ;;
 			--mode) MODE="${2:?--mode needs a value}"; shift ;;
 			--domain) DOMAIN="${2:?--domain needs a value}"; shift ;;
 			--email) EMAIL="${2:?--email needs a value}"; shift ;;
@@ -218,6 +223,8 @@ parse_args() {
 			--hf-mirror) HF_MIRROR=1 ;;
 			--image) USER_IMAGE="${2:?--image needs a value}"; shift ;;
 			-y|--yes) ASSUME_YES=1 ;;
+			--swap) SWAP_SIZE="${2:?--swap needs a value}"; shift ;;
+			--no-swap) NO_SWAP=1 ;;
 			--lock-signup) LOCK_SIGNUP=1 ;;
 			--dry-run) DRY_RUN=1 ;;
 			--purge) PURGE=1 ;;
@@ -333,7 +340,99 @@ ensure_base_tools() {
 	ok "curl/tar/gzip/openssl ready"
 }
 
+ensure_swap() {
+	[ "$NO_SWAP" = 1 ] && return 0
+	local mem_mb sw_mb
+	mem_mb=$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
+	sw_mb=$(awk '/SwapTotal/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
+	if [ "$mem_mb" -ge 2600 ] || [ "$sw_mb" -ge 1024 ]; then
+		[ "$sw_mb" -ge 1024 ] && info "swap: ${sw_mb} MB already present"
+		return 0
+	fi
+	step "Swap"
+	info "RAM ${mem_mb} MB with ${sw_mb} MB swap — adding a ${SWAP_SIZE} swapfile (--no-swap to skip)"
+	if [ ! -f /swapfile ]; then
+		if ! run fallocate -l "$SWAP_SIZE" /swapfile; then
+			run dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+		fi
+	fi
+	run chmod 600 /swapfile
+	run mkswap /swapfile || true
+	run swapon /swapfile || true
+	if [ "$DRY_RUN" != 1 ]; then
+		grep -q '^/swapfile' /etc/fstab || printf '/swapfile none swap sw 0 0\n' >>/etc/fstab
+	fi
+	ok "swapfile ${SWAP_SIZE} active"
+}
+
 # --------------------------------------------------------------- docker ------
+docker_daemon_ok() { docker info >/dev/null 2>&1; }
+
+systemd_running() { [ -d /run/systemd/system ] && have systemctl; }
+
+virt_type() {
+	if have systemd-detect-virt; then
+		local v
+		v="$(systemd-detect-virt 2>/dev/null || true)"
+		printf '%s' "${v:-none}"
+		return
+	fi
+	printf 'unknown'
+}
+
+snap_docker() { have snap && snap list docker >/dev/null 2>&1; }
+
+start_docker_daemon() {
+	info "Docker daemon is not answering — trying to start it"
+	if snap_docker; then run snap start docker || true; fi
+	if systemd_running; then
+		run systemctl enable docker || true
+		run systemctl start docker || true
+	fi
+	if have service; then run service docker start || true; fi
+	if [ "$DRY_RUN" = 1 ]; then return 0; fi
+
+	sleep 3
+	if docker_daemon_ok; then
+		ok "daemon: running"
+		return 0
+	fi
+
+	if have dockerd; then
+		info "Trying dockerd directly (log: /var/log/dockerd.log)"
+		nohup dockerd >/var/log/dockerd.log 2>&1 &
+		sleep 6
+		if docker_daemon_ok; then
+			ok "daemon: running (started dockerd manually)"
+			return 0
+		fi
+		warn "dockerd did not start: $(tail -n 2 /var/log/dockerd.log 2>/dev/null | tr '\n' ' ')"
+	fi
+	return 1
+}
+
+docker_failure_help() {
+	warn "Docker daemon could not be started on this host."
+	cat <<TXT
+
+  Details
+    virtualisation : $(virt_type)
+    systemd        : $(systemd_running && printf yes || printf no)
+    snap docker    : $(snap_docker && printf yes || printf no)
+    dockerd log    : $(tail -n 1 /var/log/dockerd.log 2>/dev/null || printf '-')
+
+  What to do
+    1. Start Docker once by hand, then re-run this installer:
+         sudo systemctl start docker     # or: sudo snap start docker
+    2. Snap Docker cannot run Compose the same way — install the classic engine:
+         sudo curl -fsSL https://get.docker.com | sh
+    3. On an LXC/OpenVZ container without privileged Docker, use native mode:
+         sudo bash install.sh --mode native --domain YOURDOMAIN --email YOU@MAIL
+    4. Need more detail? Run:  sudo bash install.sh doctor
+
+TXT
+}
+
 ensure_docker() {
 	step "Docker engine"
 	if have docker; then
@@ -351,7 +450,14 @@ ensure_docker() {
 			esac
 		fi
 	fi
-	run systemctl enable --now docker
+
+	if docker_daemon_ok; then
+		ok "daemon: running"
+	elif ! start_docker_daemon; then
+		docker_failure_help
+		return 1
+	fi
+
 	configure_registry_mirrors
 	WHAT_COMPOSE="$(detect_compose)"
 	case "$WHAT_COMPOSE" in
@@ -359,6 +465,7 @@ ensure_docker() {
 		docker-compose) ok "compose: legacy docker-compose" ;;
 		*) die "Neither 'docker compose' nor 'docker-compose' is available." ;;
 	esac
+	return 0
 }
 
 detect_compose() {
@@ -397,8 +504,8 @@ configure_registry_mirrors() {
   "log-opts": { "max-size": "10m", "max-file": "3" }
 }
 JSON
-	run systemctl daemon-reload
-	run systemctl restart docker
+	run systemctl daemon-reload || true
+	run systemctl restart docker || true
 	ok "Mirrors: $REGISTRY_MIRRORS"
 }
 
@@ -716,6 +823,17 @@ server {
 NGINX
 }
 
+is_placeholder_domain() {
+	case "$DOMAIN" in
+		example.com|example.org|example.net|*.example.com|*.example.org|*.example.net) return 0 ;;
+	esac
+	return 1
+}
+
+domain_ip() { getent ahostsv4 "$DOMAIN" 2>/dev/null | awk 'NR==1{print $1}'; }
+
+server_ip() { curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true; }
+
 setup_nginx() {
 	step "Nginx reverse proxy"
 	if ! have nginx; then pkg_install nginx; fi
@@ -735,6 +853,22 @@ setup_nginx() {
 	if [ -n "$DOMAIN" ] && [ "$(tls_on)" = 1 ]; then
 		step "HTTPS (Let's Encrypt)"
 		[ -n "$EMAIL" ] || die "--email is required to issue a Let's Encrypt certificate"
+		if is_placeholder_domain; then
+			warn "$DOMAIN is a placeholder — skipping TLS. Re-run with your real domain."
+			return 0
+		fi
+		local sip dip
+		sip="$(server_ip)"; dip="$(domain_ip)"
+		if [ -z "$dip" ]; then
+			warn "DNS: $DOMAIN does not resolve yet — skipping TLS."
+			warn "Point an A record to $sip, then run: bash $INSTALL_DIR/install.sh --domain $DOMAIN --email $EMAIL"
+			return 0
+		fi
+		if [ -n "$sip" ] && [ "$sip" != "$dip" ]; then
+			warn "DNS: $DOMAIN -> $dip, but this server is $sip — skipping TLS."
+			warn "Fix the A record, then run: bash $INSTALL_DIR/install.sh --domain $DOMAIN --email $EMAIL"
+			return 0
+		fi
 		have certbot || pkg_install certbot python3-certbot-nginx
 		run certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos -m "$EMAIL" --redirect
 		ok "TLS configured for $DOMAIN"
@@ -840,11 +974,15 @@ cmd_install() {
 	fi
 
 	info "Plan: mode=$MODE · port=$PORT · domain=${DOMAIN:-none} · data=$DATA_DIR · postgres=$WITH_PG · redis=$WITH_REDIS · ollama=$WITH_OLLAMA · gpu=$GPU"
+	if is_placeholder_domain; then
+		warn "$DOMAIN looks like a placeholder — HTTPS will be skipped. Pass your real domain or drop --domain."
+	fi
 	confirm
 
 	mdir "$INSTALL_DIR"
 	mdir "$DATA_DIR"
 	[ -n "$OLLAMA_DIR" ] || OLLAMA_DIR="$DATA_DIR/ollama"
+	ensure_swap
 
 	if [ "$DRY_RUN" != 1 ] && [ -f "$0" ] && [ "$(basename "$0")" != "bash" ]; then
 		install -m 700 "$0" "$INSTALL_DIR/install.sh" 2>/dev/null || true
@@ -861,7 +999,9 @@ cmd_install() {
 }
 
 install_docker_mode() {
-	ensure_docker
+	if ! ensure_docker; then
+		die "Docker is not usable on this host — see the options above, or use --mode native."
+	fi
 	local pg_pass bind img
 	pg_pass="$(gen_secret | cut -c1-24)"
 	bind="$(pick_bind)"
@@ -1181,6 +1321,45 @@ cmd_status() {
 	hr
 }
 
+cmd_doctor() {
+	detect_os
+	load_paths
+	hr
+	printf '%sDiagnostics%s\n' "$C_B" "$C_R"
+	hr
+	local mem sw disk busy="" p
+	mem=$(awk '/MemTotal/{printf "%d MB",$2/1024}' /proc/meminfo 2>/dev/null)
+	sw=$(awk '/SwapTotal/{printf "%d MB",$2/1024}' /proc/meminfo 2>/dev/null)
+	disk=$(df -Ph / | awk 'NR==2{print $4" free of "$2}')
+	for p in 80 443 8080; do
+		(exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && busy="$busy $p"
+	done
+	row() { printf '  %-14s %s\n' "$1" "$2"; }
+	row os "$OS_ID $OS_VER ($ARCH)"
+	row virt "$(virt_type)"
+	row ram "$mem"
+	row swap "$sw"
+	row disk "$disk"
+	row python "$( (have python3 && python3 -V 2>&1) || printf missing)"
+	if have docker; then
+		row docker "$(docker --version 2>&1)"
+		row daemon "$(docker_daemon_ok && printf running || printf 'not running')"
+		row compose "$(detect_compose)"
+		row snap "$(snap_docker && printf 'docker via snap' || printf no)"
+	else
+		row docker missing
+	fi
+	row nginx "$(have nginx && printf installed || printf missing)"
+	row listening "127.0.0.1:${busy:- nothing on 80/443/8080}"
+	if [ -f "$COMPOSE_FILE" ]; then
+		row stack "$(compose ps --format '{{.Name}}={{.State}}' 2>/dev/null | tr '\n' ' ' || printf '-')"
+	fi
+	row health "$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1 && printf ok || printf unreachable)"
+	row public-ip "$(server_ip)"
+	if [ -n "${DOMAIN:-}" ]; then row "dns $DOMAIN" "$(domain_ip)"; fi
+	hr
+}
+
 cmd_logs() {
 	load_paths
 	if [ -f "$COMPOSE_FILE" ]; then compose logs -f --tail=200; else journalctl -u open-webui -f -n 200; fi
@@ -1233,6 +1412,7 @@ main() {
 		backup) cmd_backup "$@" ;;
 		restore) cmd_restore "$@" ;;
 		status) cmd_status ;;
+		doctor) cmd_doctor ;;
 		logs) cmd_logs ;;
 		lock-signup) cmd_lock_signup "$@" ;;
 		uninstall) cmd_uninstall "$@" ;;

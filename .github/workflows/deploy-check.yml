@@ -73,6 +73,18 @@ jobs:
           grep -q 'Restart=always' "$unit"
           echo "native profile OK"
 
+      - name: Doctor runs (read-only)
+        run: |
+          bash deploy/install.sh doctor | tee /tmp/doctor.txt
+          grep -q 'Diagnostics' /tmp/doctor.txt
+          grep -q 'daemon' /tmp/doctor.txt
+
+      - name: Placeholder domain skips TLS instead of failing
+        run: |
+          out=$(bash deploy/install.sh --dry-run -y --force --domain ai.example.com --email ci@example.com 2>&1)
+          grep -q 'placeholder' <<<"$out"
+          ! grep -q 'certbot --nginx' <<<"$out"
+
       - name: Ensure no stray artifacts inside the repo
         run: |
           if [ -n "$(git status --porcelain)" ]; then
