@@ -20,6 +20,7 @@
 | با Ollama و مدل ۷B روی GPU | ۴ vCPU / ۱۶GB + GPU | ۸۰GB |
 
 - ARM64 کامل پشتیبانی می‌شود (مثلاً Oracle Cloud Free با ۴ هسته و ۲۴GB رم گزینه‌ی عالی و رایگانی است).
+- روی سرورهای ۲ گیگ‌رم، نصب‌کننده خودش یک **swap دو گیگابایتی** می‌سازد تا بیلد و ایمبدینگ‌ها کم نیاورند (با `--no-swap` خاموش کنید، با `--swap 4G` بزرگ‌ترش کنید).
 - سیستم‌عامل پیشنهادی: **Ubuntu 24.04 LTS** یا Debian 12.
 - به یک دامنه (اختیاری ولی توصیه‌شده) برای HTTPS نیاز دارید؛ رکورد `A` را قبل از اجرا به IP سرور بدهید.
 
@@ -33,6 +34,8 @@
 curl -fsSL https://raw.githubusercontent.com/PersianGulf00/IRANAI/main/deploy/install.sh \
   | sudo bash -s -- --domain ai.example.com --email you@example.com
 ```
+
+> دامنه را حتماً با دامنه‌ی واقعی خودتان عوض کنید. اگر دامنه‌ی تستی مثل `ai.example.com` بدهید، نصب‌کننده نصب را کامل می‌کند ولی صدور SSL را رد می‌کند و دستور تکرارش را نشان می‌دهد.
 
 بدون دامنه (دسترسی با `http://IP:8080`):
 
@@ -154,6 +157,7 @@ sudo bash install.sh --image ghcr.io/open-webui/open-webui:v0.14.0
 
 ```bash
 sudo /opt/open-webui/install.sh status       # وضعیت، پورت، سلامت، مصرف دیسک
+sudo /opt/open-webui/install.sh doctor       # تشخیص کامل: OS، رم/سواپ، داکر، پورت‌ها، DNS
 sudo /opt/open-webui/install.sh logs         # لاگ زنده
 sudo /opt/open-webui/install.sh backup       # بکاپ فشرده در /var/backups/open-webui
 sudo /opt/open-webui/install.sh upgrade      # بکاپ + pull + ری‌استارت
@@ -188,7 +192,10 @@ sudo crontab -e
 | کندی/فریز با RAG | رم کم برای ایمبدینگ | پلن ۴GB به بالا، یا `--with-postgres` + ایمبدینگ سبک‌تر |
 | `database is locked` در SQLite | چند کاربر همزمان | مهاجرت به Postgres: `--with-postgres` (نصب تازه) یا تنظیم `DATABASE_URL` و بازگردانی بکاپ |
 | خطای صدور گواهی SSL | DNS به سرور اشاره نمی‌کند یا ۸۰ بسته است | `dig +short ai.example.com`، باز بودن ۸۰، و تکرار `certbot --nginx -d ...` |
+| `Failed to enable unit: Unit file docker.service does not exist` | Docker از snap یا ایمیج هاستینگ آمده و سرویس با این نام ثبت نشده | نسخه‌ی فعلی خودش دیمن را با `snap start docker` / `systemctl start docker` / `dockerd` بالا می‌آورد؛ اگر باز هم نشد: `sudo systemctl start docker` یا `sudo snap start docker` و سپس اجرای دوباره. جزئیات: `install.sh doctor` |
 | `curl: (35)` هنگام نصب داکر | فیلتر/DPI روی get.docker.com | نصب دستی داکر از مخزن distro (`apt install docker.io docker-compose-v2`) |
+| «Less than 2 GB RAM» و توقف | رم کم برای ایمبدینگ/RAG | سواپ خودکار ساخته می‌شود؛ برای ادامه‌ی اجباری `--force` یا `--swap 4G` |
+| `Failed to start dockerd` روی LXC/OpenVZ | کانتینر بدون دسترسی privileged | حالت native: `--mode native` (روی اوبونتو ۲۲.۰۴ نیاز به پایتون ۳.۱۱ دارد) یا درخواست فعال‌سازی Docker از هاستینگ |
 | پرشدن دیسک | `vector_db`، `uploads`، مدل‌های Ollama | `docker system prune -af`، انتقال `--data-dir`/`--ollama-dir` به دیسک بزرگ‌تر |
 
 ---
@@ -235,6 +242,7 @@ sudo crontab -e
 --with-postgres                    --with-redis        --gpu
 --from-source DIR                  --timezone TZ
 --registry-mirror URL              --pip-mirror URL    --hf-mirror
+--swap 2G                          --no-swap
 --image IMAGE                      --lock-signup       --dry-run
 -y/--yes                           --force
 ```
