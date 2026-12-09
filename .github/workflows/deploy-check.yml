@@ -85,6 +85,13 @@ jobs:
           grep -q 'placeholder' <<<"$out"
           ! grep -q 'certbot --nginx' <<<"$out"
 
+      - name: Docker CLI without engine is detected and repaired
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w ubuntu:24.04 bash -c '
+            apt-get update -qq && apt-get install -y -qq curl ca-certificates openssl >/dev/null
+            bash deploy/tests/cli-only.sh
+          '
+
       - name: Ensure no stray artifacts inside the repo
         run: |
           if [ -n "$(git status --porcelain)" ]; then

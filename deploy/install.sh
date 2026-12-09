@@ -418,42 +418,76 @@ docker_failure_help() {
   Details
     virtualisation : $(virt_type)
     systemd        : $(systemd_running && printf yes || printf no)
+    dockerd        : $(have dockerd && command -v dockerd || printf 'missing (CLI only)')
     snap docker    : $(snap_docker && printf yes || printf no)
     dockerd log    : $(tail -n 1 /var/log/dockerd.log 2>/dev/null || printf '-')
 
   What to do
+TXT
+	if ! have dockerd; then
+		cat <<TXT
+    1. Only the Docker CLI is installed — the engine is missing. Install it, then re-run:
+         sudo curl -fsSL https://get.docker.com | sh
+         # or:  sudo apt install docker.io containerd
+TXT
+	else
+		cat <<TXT
     1. Start Docker once by hand, then re-run this installer:
          sudo systemctl start docker     # or: sudo snap start docker
-    2. Snap Docker cannot run Compose the same way — install the classic engine:
-         sudo curl -fsSL https://get.docker.com | sh
-    3. On an LXC/OpenVZ container without privileged Docker, use native mode:
-         sudo bash install.sh --mode native --domain YOURDOMAIN --email YOU@MAIL
-    4. Need more detail? Run:  sudo bash install.sh doctor
+TXT
+	fi
+	cat <<TXT
+    2. If this is an LXC/OpenVZ container without privileged Docker, use native mode:
+         sudo bash install.sh --mode native
+    3. Need more detail?
+         sudo bash install.sh doctor
 
 TXT
+}
+
+install_docker_engine() {
+	info "Installing the Docker engine (daemon + compose plugin)"
+	if [ "$DRY_RUN" = 1 ]; then
+		printf '     [dry-run] curl -fsSL https://get.docker.com | sh\n'
+		return 0
+	fi
+	if bash -c 'curl -fsSL https://get.docker.com | sh'; then
+		ok "engine installed via get.docker.com"
+		return 0
+	fi
+	warn "get.docker.com failed — trying distro packages"
+	case "$PKG" in
+		apt)
+			run env DEBIAN_FRONTEND=noninteractive apt-get update -y || true
+			local aptopts=(-y --no-install-recommends --allow-downgrades -o Dpkg::Options::=--force-overwrite)
+			run env DEBIAN_FRONTEND=noninteractive apt-get install "${aptopts[@]}" docker.io containerd docker-compose-v2 \
+				|| run env DEBIAN_FRONTEND=noninteractive apt-get install "${aptopts[@]}" docker.io containerd docker-compose \
+				|| run env DEBIAN_FRONTEND=noninteractive apt-get install "${aptopts[@]}" docker.io containerd \
+				|| true
+			;;
+		dnf|yum) pkg_install docker-ce containerd.io || pkg_install docker containerd || true ;;
+		*) warn "Install Docker manually: https://docs.docker.com/engine/install/" ; return 1 ;;
+	esac
+	have dockerd
 }
 
 ensure_docker() {
 	step "Docker engine"
 	if have docker; then
 		ok "docker: $(docker --version)"
-	else
-		info "Docker not found — installing"
-		if [ "$DRY_RUN" = 1 ]; then
-			printf '     [dry-run] curl -fsSL https://get.docker.com | sh\n'
-		elif ! bash -c 'curl -fsSL https://get.docker.com | sh'; then
-			warn "get.docker.com failed; trying distro packages"
-			case "$PKG" in
-				apt) pkg_install docker.io docker-compose-v2 || pkg_install docker.io docker-compose ;;
-				dnf|yum) pkg_install docker docker-compose-plugin || pkg_install docker docker-compose ;;
-				*) die "Install Docker manually: https://docs.docker.com/engine/install/" ;;
-			esac
+		if ! have dockerd; then
+			warn "Docker CLI found, but the engine (dockerd) is missing — installing it."
+			install_docker_engine || true
 		fi
+	else
+		install_docker_engine || true
 	fi
 
 	if docker_daemon_ok; then
 		ok "daemon: running"
-	elif ! start_docker_daemon; then
+	elif start_docker_daemon && docker_daemon_ok; then
+		:
+	else
 		docker_failure_help
 		return 1
 	fi
@@ -463,7 +497,7 @@ ensure_docker() {
 	case "$WHAT_COMPOSE" in
 		"docker compose") ok "compose: docker compose (v2)" ;;
 		docker-compose) ok "compose: legacy docker-compose" ;;
-		*) die "Neither 'docker compose' nor 'docker-compose' is available." ;;
+		*) die "Neither 'docker compose' nor 'docker-compose' is available. Install the compose plugin: apt install docker-compose-v2" ;;
 	esac
 	return 0
 }
@@ -1344,6 +1378,7 @@ cmd_doctor() {
 	if have docker; then
 		row docker "$(docker --version 2>&1)"
 		row daemon "$(docker_daemon_ok && printf running || printf 'not running')"
+		row engine "$(have dockerd && printf present || printf 'MISSING (docker CLI only)')"
 		row compose "$(detect_compose)"
 		row snap "$(snap_docker && printf 'docker via snap' || printf no)"
 	else
