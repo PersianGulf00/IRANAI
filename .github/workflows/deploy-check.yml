@@ -85,6 +85,16 @@ jobs:
           grep -q 'placeholder' <<<"$out"
           ! grep -q 'certbot --nginx' <<<"$out"
 
+      - name: Docker CLI without engine is detected and repaired
+        run: |
+          mkdir -p /tmp/fakebin
+          printf '#!/bin/sh\ncase "$1" in --version) echo "Docker version 29.0.0, build test" ;; *) exit 1 ;; esac\n' > /tmp/fakebin/docker
+          chmod +x /tmp/fakebin/docker
+          out=$(PATH=/tmp/fakebin:$PATH bash deploy/install.sh --dry-run -y --force 2>&1 || true)
+          grep -q 'engine (dockerd) is missing' <<<"$out"
+          grep -q 'get.docker.com' <<<"$out"
+          echo "CLI-only detection OK"
+
       - name: Ensure no stray artifacts inside the repo
         run: |
           if [ -n "$(git status --porcelain)" ]; then

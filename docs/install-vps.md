@@ -193,6 +193,7 @@ sudo crontab -e
 | `database is locked` در SQLite | چند کاربر همزمان | مهاجرت به Postgres: `--with-postgres` (نصب تازه) یا تنظیم `DATABASE_URL` و بازگردانی بکاپ |
 | خطای صدور گواهی SSL | DNS به سرور اشاره نمی‌کند یا ۸۰ بسته است | `dig +short ai.example.com`، باز بودن ۸۰، و تکرار `certbot --nginx -d ...` |
 | `Failed to enable unit: Unit file docker.service does not exist` | Docker از snap یا ایمیج هاستینگ آمده و سرویس با این نام ثبت نشده | نسخه‌ی فعلی خودش دیمن را با `snap start docker` / `systemctl start docker` / `dockerd` بالا می‌آورد؛ اگر باز هم نشد: `sudo systemctl start docker` یا `sudo snap start docker` و سپس اجرای دوباره. جزئیات: `install.sh doctor` |
+| `docker` هست ولی `daemon: not running` و `dockerd` نیست (`engine MISSING (docker CLI only)`) | فقط کلاینت داکر نصب شده، موتور نه | از نسخه‌ی جدید اسکریپت خودش موتور را نصب می‌کند؛ دستی هم: `sudo curl -fsSL https://get.docker.com \| sh` یا `sudo apt install docker.io containerd` |
 | `curl: (35)` هنگام نصب داکر | فیلتر/DPI روی get.docker.com | نصب دستی داکر از مخزن distro (`apt install docker.io docker-compose-v2`) |
 | «Less than 2 GB RAM» و توقف | رم کم برای ایمبدینگ/RAG | سواپ خودکار ساخته می‌شود؛ برای ادامه‌ی اجباری `--force` یا `--swap 4G` |
 | `Failed to start dockerd` روی LXC/OpenVZ | کانتینر بدون دسترسی privileged | حالت native: `--mode native` (روی اوبونتو ۲۲.۰۴ نیاز به پایتون ۳.۱۱ دارد) یا درخواست فعال‌سازی Docker از هاستینگ |
