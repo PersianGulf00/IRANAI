@@ -15,9 +15,16 @@ SYSTEMD_UNIT="/etc/systemd/system/${SERVICE_NAME}.service"
 WEB_SYSTEMD_UNIT="/etc/systemd/system/${WEB_SERVICE_NAME}.service"
 NGINX_SITE="/etc/nginx/sites-available/ultroid-manager.conf"
 NGINX_ENABLED="/etc/nginx/sites-enabled/ultroid-manager.conf"
+APACHE_SITE="/etc/apache2/sites-available/ultroid-manager.conf"
+APACHE_ENABLED="/etc/apache2/sites-enabled/ultroid-manager.conf"
+PROXY_SERVICE=""
+PROXY_SITE=""
+PROXY_ENABLED=""
+WEB_SERVER=""
+DETECTED_WEB_SERVER=""
 ACME_ROOT="/var/www/letsencrypt"
 RENEWAL_HOOK_DIR="/etc/letsencrypt/renewal-hooks/deploy"
-RENEWAL_HOOK="${RENEWAL_HOOK_DIR}/ultroid-manager-reload-nginx"
+RENEWAL_HOOK=""
 WEB_PORT="8765"
 REPO_URL="https://github.com/PersianGulf00/IRANAI.git"
 REF="${ULTROID_MANAGER_REF:-main}"
@@ -45,6 +52,7 @@ INSTALL_DIR_CREATED=0
 CONFIG_DIR_CREATED=0
 BOT_UNIT_CREATED=0
 WEB_UNIT_CREATED=0
+APACHE_MODULES_CREATED=()
 OLD_BOT_ACTIVE=0
 OLD_WEB_ACTIVE=0
 answer=""
@@ -54,6 +62,66 @@ warn() { printf '[warn] %s\n' "$*" >&2; }
 die() { printf '[fail] %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+select_proxy() {
+	case "$WEB_SERVER" in
+		nginx)
+			PROXY_SERVICE="nginx"
+			PROXY_SITE="$NGINX_SITE"
+			PROXY_ENABLED="$NGINX_ENABLED"
+			RENEWAL_HOOK="${RENEWAL_HOOK_DIR}/ultroid-manager-reload-nginx"
+			;;
+		apache)
+			PROXY_SERVICE="apache2"
+			PROXY_SITE="$APACHE_SITE"
+			PROXY_ENABLED="$APACHE_ENABLED"
+			RENEWAL_HOOK="${RENEWAL_HOOK_DIR}/ultroid-manager-reload-apache"
+			;;
+		*) die "Unsupported reverse proxy: $WEB_SERVER" ;;
+	esac
+}
+
+proxy_configtest() {
+	if [[ "$WEB_SERVER" == apache ]]; then
+		apache2ctl configtest
+	else
+		nginx -t
+	fi
+}
+
+proxy_reload() { systemctl reload "$PROXY_SERVICE"; }
+
+detect_proxy() {
+	local apache_active=0 nginx_active=0
+	if systemctl is-active --quiet apache2.service 2>/dev/null; then apache_active=1; fi
+	if systemctl is-active --quiet nginx.service 2>/dev/null; then nginx_active=1; fi
+	if ((apache_active == 1 && nginx_active == 1)); then
+		die "Both Apache and Nginx are active. Stop neither; select and configure a single reverse proxy before installing the Mini App."
+	elif ((apache_active == 1)); then
+		WEB_SERVER="apache"
+	elif ((nginx_active == 1)); then
+		WEB_SERVER="nginx"
+	else
+		WEB_SERVER="nginx"
+		have ss || die "Cannot safely inspect port 80; install iproute2 (the ss command) and rerun."
+		if ss -ltnp 'sport = :80' 2>/dev/null | grep -q LISTEN; then
+			die "Port 80 is in use by an inactive or unmanaged service. Stop neither; inspect the listener before installing."
+		fi
+	fi
+	DETECTED_WEB_SERVER="$WEB_SERVER"
+	select_proxy
+}
+
+assert_proxy_port_available() {
+	local port="$1" expected="" listeners=""
+	have ss || die "Cannot safely inspect port $port; install iproute2 (the ss command) and rerun."
+	listeners="$(ss -H -ltnp "sport = :$port" 2>/dev/null || true)"
+	[[ -n "$listeners" ]] || return 0
+	if [[ "$WEB_SERVER" == apache ]]; then expected="apache2"; else expected="nginx"; fi
+	if printf '%s\n' "$listeners" | awk -v expected="$expected" 'index($0, expected) == 0 { conflict = 1 } END { exit !conflict }'; then
+		die "Port $port is also used by a process other than $PROXY_SERVICE. Stop neither; resolve the listener conflict first."
+	fi
+}
+
 usage() {
 	cat <<'USAGE'
 Ultroid Manager — free beta bot + Telegram Mini App installer
@@ -61,8 +129,9 @@ Ultroid Manager — free beta bot + Telegram Mini App installer
 Usage:
   sudo bash deploy/ultroid-manager/install-ubuntu.sh [--ref REF] [--help]
 
-The installer asks for a public subdomain, configures Nginx and Let's Encrypt HTTPS,
-and installs the Mini App backend on localhost. DNS must already point to this server;
+The installer uses an active Apache or Nginx reverse proxy when available; if neither is
+active, it may install Nginx only when ports 80 and 443 are available. It configures
+Let's Encrypt HTTPS and a localhost-only Mini App backend. DNS must already point here;
 ports 80/tcp and 443/tcp must be reachable. The installer does not change DNS records.
 
 A dedicated BotFather token and one or more numeric manager IDs are requested only on
@@ -105,6 +174,10 @@ import sys
 if sys.version_info < (3, 10):
     raise SystemExit(1)
 PY
+
+detect_proxy
+assert_proxy_port_available 80
+assert_proxy_port_available 443
 
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
 	SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -183,30 +256,26 @@ cleanup() {
 			else
 				rm -f -- "$WEB_SYSTEMD_UNIT"
 			fi
-			if [[ -f "$BACKUP_ROOT/nginx-site" ]]; then
-				install -d -o root -g root -m 0755 "$(dirname -- "$NGINX_SITE")"
-				cp -a "$BACKUP_ROOT/nginx-site" "$NGINX_SITE"
+			if [[ -f "$BACKUP_ROOT/proxy-site" ]]; then
+				install -d -o root -g root -m 0755 "$(dirname -- "$PROXY_SITE")"
+				cp -a "$BACKUP_ROOT/proxy-site" "$PROXY_SITE"
 			else
-				rm -f -- "$NGINX_SITE"
+				rm -f -- "$PROXY_SITE"
 			fi
-			if [[ -L "$BACKUP_ROOT/nginx-enabled" ]]; then
-				install -d -o root -g root -m 0755 "$(dirname -- "$NGINX_ENABLED")"
-				cp -a "$BACKUP_ROOT/nginx-enabled" "$NGINX_ENABLED"
+			if [[ -L "$BACKUP_ROOT/proxy-enabled" ]]; then
+				install -d -o root -g root -m 0755 "$(dirname -- "$PROXY_ENABLED")"
+				cp -a "$BACKUP_ROOT/proxy-enabled" "$PROXY_ENABLED"
 			else
-				rm -f -- "$NGINX_ENABLED"
+				rm -f -- "$PROXY_ENABLED"
 			fi
 			systemctl daemon-reload >/dev/null 2>&1 || true
-			if have nginx && nginx -t >/dev/null 2>&1; then
-				systemctl reload nginx >/dev/null 2>&1 || true
-			fi
+			if proxy_configtest >/dev/null 2>&1; then proxy_reload >/dev/null 2>&1 || true; fi
 			if ((OLD_BOT_ACTIVE == 1)); then systemctl start "${SERVICE_NAME}.service" >/dev/null 2>&1 || true; fi
 			if ((OLD_WEB_ACTIVE == 1)); then systemctl start "${WEB_SERVICE_NAME}.service" >/dev/null 2>&1 || true; fi
 		elif ((SITE_CREATED == 1 && ORIGINAL_SITE_EXISTS == 0)); then
 			# The temporary ACME vhost was the only change; the old bot was never stopped.
-			rm -f -- "$NGINX_ENABLED" "$NGINX_SITE"
-			if have nginx && nginx -t >/dev/null 2>&1; then
-				systemctl reload nginx >/dev/null 2>&1 || true
-			fi
+			rm -f -- "$PROXY_ENABLED" "$PROXY_SITE"
+			if proxy_configtest >/dev/null 2>&1; then proxy_reload >/dev/null 2>&1 || true; fi
 		fi
 	elif ((INSTALL_COMPLETE == 0)); then
 		if ((BOT_UNIT_CREATED == 1 || WEB_UNIT_CREATED == 1)); then
@@ -220,10 +289,8 @@ cleanup() {
 		((INSTALL_DIR_CREATED == 0)) || rm -rf -- "$INSTALL_DIR"
 		if ((CONFIG_DIR_CREATED == 1)); then rm -rf -- "$CONFIG_DIR"; fi
 		if ((SITE_CREATED == 1)); then
-			rm -f -- "$NGINX_ENABLED" "$NGINX_SITE"
-			if have nginx && nginx -t >/dev/null 2>&1; then
-				systemctl reload nginx >/dev/null 2>&1 || true
-			fi
+			rm -f -- "$PROXY_ENABLED" "$PROXY_SITE"
+			if proxy_configtest >/dev/null 2>&1; then proxy_reload >/dev/null 2>&1 || true; fi
 		fi
 	fi
 
@@ -233,6 +300,12 @@ cleanup() {
 	if [[ -n "$BACKUP_ROOT" && "$BACKUP_ROOT" == /tmp/iranai-manager-upgrade.* ]]; then
 		rm -rf -- "$BACKUP_ROOT"
 	fi
+	if ((INSTALL_COMPLETE == 0)) && [[ "$WEB_SERVER" == apache ]] && ((${#APACHE_MODULES_CREATED[@]} > 0)); then
+		for module in "${APACHE_MODULES_CREATED[@]}"; do a2dismod -f "$module" >/dev/null 2>&1 || true; done
+		if systemctl is-active --quiet apache2.service 2>/dev/null && apache2ctl configtest >/dev/null 2>&1; then
+			systemctl reload apache2.service >/dev/null 2>&1 || true
+		fi
+	fi
 	if ((status != 0 && INSTALL_COMPLETE == 0)); then
 		warn "Installation was not completed. DNS and firewall changes (if any) may need to be checked manually."
 	fi
@@ -240,9 +313,8 @@ cleanup() {
 trap cleanup EXIT
 
 # Detect a complete prior manager install so upgrades preserve its token, IDs, and database.
-if [[ -e "$NGINX_SITE" ]]; then ORIGINAL_SITE_EXISTS=1; fi
 existing_any=0
-for path in "$INSTALL_DIR" "$STATE_DIR" "$CONFIG_DIR" "$ENV_FILE" "$SYSTEMD_UNIT" "$WEB_SYSTEMD_UNIT" "$NGINX_SITE" "$NGINX_ENABLED"; do
+for path in "$INSTALL_DIR" "$STATE_DIR" "$CONFIG_DIR" "$ENV_FILE" "$SYSTEMD_UNIT" "$WEB_SYSTEMD_UNIT" "$NGINX_SITE" "$NGINX_ENABLED" "$APACHE_SITE" "$APACHE_ENABLED"; do
 	if [[ -e "$path" || -L "$path" ]]; then existing_any=1; fi
 done
 service_user_exists=0
@@ -264,13 +336,27 @@ if ((UPGRADE_MODE == 1)); then
 	BETA_DAYS="${BETA_DAYS:-0}"
 	[[ "$BETA_DAYS" =~ ^[0-9]{1,5}$ ]] && ((10#$BETA_DAYS <= 36500)) || die "Existing BETA_DAYS is malformed; inspect $ENV_FILE."
 	old_url="$(config_value MINI_APP_URL)"
+	old_proxy="$(config_value MINI_APP_PROXY)"
 	if [[ -n "$old_url" ]]; then
 		[[ "$old_url" == https://* ]] || die "Existing MINI_APP_URL is malformed; inspect $ENV_FILE."
 		EXISTING_APP_DOMAIN="${old_url#https://}"
 		EXISTING_APP_DOMAIN="${EXISTING_APP_DOMAIN%/}"
 		valid_domain "$EXISTING_APP_DOMAIN" || die "Existing MINI_APP_URL is not a supported public subdomain."
-		[[ -f "$NGINX_SITE" && -L "$NGINX_ENABLED" && -f "$WEB_SYSTEMD_UNIT" ]] || die "Existing Mini App configuration is incomplete; inspect its Nginx and systemd files."
-	elif [[ -e "$NGINX_SITE" || -e "$NGINX_ENABLED" || -e "$WEB_SYSTEMD_UNIT" ]]; then
+		if [[ -n "$old_proxy" ]]; then
+			[[ "$old_proxy" == nginx || "$old_proxy" == apache ]] || die "Existing MINI_APP_PROXY is invalid; inspect $ENV_FILE."
+			WEB_SERVER="$old_proxy"
+		elif [[ -f "$NGINX_SITE" && ! -e "$APACHE_SITE" ]]; then
+			WEB_SERVER="nginx"
+		elif [[ -f "$APACHE_SITE" && ! -e "$NGINX_SITE" ]]; then
+			WEB_SERVER="apache"
+		else
+			die "Could not identify the existing Mini App reverse proxy; inspect $NGINX_SITE and $APACHE_SITE."
+		fi
+		[[ "$WEB_SERVER" == "$DETECTED_WEB_SERVER" ]] || die "The existing Mini App uses $WEB_SERVER, but the active proxy is $DETECTED_WEB_SERVER. Refusing to switch proxies automatically; inspect both configurations first."
+		select_proxy
+		[[ -f "$PROXY_SITE" && -L "$PROXY_ENABLED" && -f "$WEB_SYSTEMD_UNIT" ]] || die "Existing Mini App configuration is incomplete; inspect its reverse-proxy and systemd files."
+		ORIGINAL_SITE_EXISTS=1
+	elif [[ -e "$NGINX_SITE" || -e "$NGINX_ENABLED" || -e "$APACHE_SITE" || -e "$APACHE_ENABLED" || -e "$WEB_SYSTEMD_UNIT" ]]; then
 		die "Mini App files exist but MINI_APP_URL is not configured; inspect the existing installation before upgrading."
 	fi
 	if systemctl is-active --quiet "${SERVICE_NAME}.service"; then OLD_BOT_ACTIVE=1; fi
@@ -304,7 +390,7 @@ fi
 
 printf '\nThe installer needs a public DNS A/AAAA record for %s pointing to this server.\n' "$APP_DOMAIN"
 printf 'DNS records are not created or changed by this script. Let\x27s Encrypt needs inbound HTTP (port 80); visitors need HTTPS (port 443).\n'
-printf 'Nginx, Certbot, a localhost-only Mini App backend, and both manager services will be configured.\n\n'
+printf '%s, Certbot, a localhost-only Mini App backend, and both manager services will be configured.\n\n' "$WEB_SERVER"
 read_value "Continue? [y/N]: " answer
 [[ "$answer" =~ ^([Yy]|[Yy][Ee][Ss])$ ]] || die "Cancelled; no installation changes were made."
 
@@ -313,7 +399,7 @@ if ! getent ahosts "$APP_DOMAIN" >/dev/null 2>&1; then
 fi
 
 if ((UPGRADE_MODE == 0)); then
-	for path in "$INSTALL_DIR" "$STATE_DIR" "$ENV_FILE" "$SYSTEMD_UNIT" "$WEB_SYSTEMD_UNIT" "$NGINX_SITE" "$NGINX_ENABLED"; do
+	for path in "$INSTALL_DIR" "$STATE_DIR" "$ENV_FILE" "$SYSTEMD_UNIT" "$WEB_SYSTEMD_UNIT" "$PROXY_SITE" "$PROXY_ENABLED"; do
 		[[ ! -e "$path" && ! -L "$path" ]] || die "$path already exists; refusing to overwrite it."
 	done
 	((service_user_exists == 0)) || die "System user '$SERVICE_USER' already exists; inspect the existing installation first."
@@ -325,9 +411,23 @@ if ((UPGRADE_MODE == 1)) && [[ -n "$EXISTING_APP_DOMAIN" ]]; then
 fi
 
 export DEBIAN_FRONTEND=noninteractive
-info "Installing Python, Nginx, and Certbot..."
+info "Installing Python, Certbot, and the selected reverse proxy ($WEB_SERVER)..."
 apt-get update
-apt-get install -y --no-install-recommends ca-certificates git python3 nginx certbot
+packages=(ca-certificates git python3 certbot)
+if [[ "$WEB_SERVER" == nginx ]]; then packages+=(nginx); fi
+apt-get install -y --no-install-recommends "${packages[@]}"
+
+if [[ "$WEB_SERVER" == apache ]]; then
+	for module in alias proxy proxy_http headers ssl rewrite; do
+		if ! a2query -m "$module" >/dev/null 2>&1; then
+			a2enmod "$module" >/dev/null
+			APACHE_MODULES_CREATED+=("$module")
+		fi
+	done
+	install -d -o root -g root -m 0755 "$(dirname -- "$APACHE_ENABLED")"
+else
+	install -d -o root -g root -m 0755 "$(dirname -- "$NGINX_ENABLED")"
+fi
 
 if [[ -z "$SOURCE_DIR" ]]; then
 	TMP_ROOT="$(mktemp -d /tmp/iranai-manager.XXXXXX)"
@@ -340,10 +440,6 @@ for required in manager_bot.py web_server.py web/index.html web/app.js web/style
 	[[ -f "$SOURCE_DIR/$required" ]] || die "Required manager file is missing: $SOURCE_DIR/$required"
 done
 
-systemctl enable nginx
-if ! systemctl is-active --quiet nginx; then
-	systemctl start nginx
-fi
 if have ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
 	info "UFW is active; allowing HTTP-01 validation and HTTPS on ports 80 and 443."
 	ufw allow 80/tcp comment 'Ultroid Manager HTTP and ACME'
@@ -356,18 +452,24 @@ if have firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
 	firewall-cmd --reload
 fi
 
-# Refuse to take over a hostname already configured by another Nginx site.
-python3 - "$APP_DOMAIN" "$NGINX_SITE" <<'PY' || die "The selected hostname is already claimed by another Nginx server block."
+# Refuse to take over a hostname already configured in the selected proxy.
+if [[ "$WEB_SERVER" == apache ]]; then
+	check_root=/etc/apache2
+else
+	check_root=/etc/nginx
+fi
+python3 - "$APP_DOMAIN" "$PROXY_SITE" "$check_root" "$WEB_SERVER" <<'PY' || die "The selected hostname is already claimed by another $WEB_SERVER virtual host."
 from pathlib import Path
 import re
 import sys
 
 domain = sys.argv[1].lower()
 own_site = Path(sys.argv[2])
-root = Path('/etc/nginx')
+root = Path(sys.argv[3])
+server = sys.argv[4]
 
-def overlaps(name: str) -> bool:
-    name = name.lower().rstrip('.')
+def overlaps(value: str) -> bool:
+    name = value.strip().strip("\"").strip("'").lower().rstrip('.')
     if name == domain:
         return True
     if name.startswith('*.') and domain.endswith(name[1:]):
@@ -386,16 +488,38 @@ for path in root.rglob('*'):
     except (OSError, RuntimeError):
         continue
     for line in content.splitlines():
-        match = re.match(r'\s*server_name\s+([^;]+);', line)
-        if match and any(overlaps(item) for item in match.group(1).split()):
-            print(f'{path}: {match.group(1)}', file=sys.stderr)
-            raise SystemExit(1)
+        if server == 'apache':
+            directive = line.split('#', 1)[0].strip()
+            match = re.match(r'^(?:ServerName|ServerAlias)\s+(.+)$', directive, re.I)
+        else:
+            match = re.match(r'\s*server_name\s+([^;]+);', line)
+        if match:
+            names = match.group(1).split()
+            if any(overlaps(item) for item in names):
+                print(f'{path}: {match.group(1)}', file=sys.stderr)
+                raise SystemExit(1)
 PY
 
 install -d -o root -g root -m 0755 "$ACME_ROOT"
-if [[ ! -e "$NGINX_SITE" ]]; then
-	SITE_TMP="$(mktemp /etc/nginx/sites-available/ultroid-manager.XXXXXX)"
-	cat >"$SITE_TMP" <<NGINX
+if [[ ! -e "$PROXY_SITE" ]]; then
+	SITE_TMP="$(mktemp "$(dirname -- "$PROXY_SITE")/ultroid-manager.XXXXXX")"
+	if [[ "$WEB_SERVER" == apache ]]; then
+		cat >"$SITE_TMP" <<APACHE
+<VirtualHost *:80>
+    ServerName $APP_DOMAIN
+    CustomLog /dev/null combined
+    ErrorLog /var/log/apache2/ultroid-manager-error.log
+    Alias /.well-known/acme-challenge/ "$ACME_ROOT/.well-known/acme-challenge/"
+    <Directory "$ACME_ROOT/.well-known/acme-challenge/">
+        Options None
+        AllowOverride None
+        Require all granted
+    </Directory>
+    RedirectMatch 404 ^/(?!\.well-known/acme-challenge/).*
+</VirtualHost>
+APACHE
+	else
+		cat >"$SITE_TMP" <<NGINX
 server {
     listen 80;
     listen [::]:80;
@@ -410,17 +534,29 @@ server {
     location / { return 404; }
 }
 NGINX
+	fi
 	chmod 0644 "$SITE_TMP"
-	mv -- "$SITE_TMP" "$NGINX_SITE"
+	mv -- "$SITE_TMP" "$PROXY_SITE"
 	SITE_TMP=""
 	SITE_CREATED=1
-	ln -s "$NGINX_SITE" "$NGINX_ENABLED"
-elif [[ ! -L "$NGINX_ENABLED" ]]; then
-	die "$NGINX_ENABLED exists but is not the manager's enabled-site symlink."
+	ln -s "$PROXY_SITE" "$PROXY_ENABLED"
+elif [[ ! -L "$PROXY_ENABLED" ]]; then
+	die "$PROXY_ENABLED exists but is not the manager's enabled-site symlink."
 fi
-nginx -t
-systemctl reload nginx
-
+proxy_configtest
+if [[ "$WEB_SERVER" == apache ]]; then
+	if ! systemctl is-active --quiet "$PROXY_SERVICE"; then
+		die "Apache stopped while preparing the Mini App; it was not started or replaced."
+	fi
+	proxy_reload
+else
+	systemctl enable "$PROXY_SERVICE"
+	if systemctl is-active --quiet "$PROXY_SERVICE"; then
+		proxy_reload
+	else
+		systemctl start "$PROXY_SERVICE"
+	fi
+fi
 CERTBOT_ARGS=(certonly --webroot --webroot-path "$ACME_ROOT" --cert-name "$APP_DOMAIN" -d "$APP_DOMAIN" --non-interactive --agree-tos --keep-until-expiring)
 if [[ -n "$TLS_EMAIL" ]]; then
 	CERTBOT_ARGS+=(--email "$TLS_EMAIL")
@@ -438,8 +574,8 @@ if ((UPGRADE_MODE == 1)); then
 	cp -a "$SYSTEMD_UNIT" "$BACKUP_ROOT/manager.service"
 	[[ ! -f "$WEB_SYSTEMD_UNIT" ]] || cp -a "$WEB_SYSTEMD_UNIT" "$BACKUP_ROOT/manager-web.service"
 	if ((ORIGINAL_SITE_EXISTS == 1)); then
-		cp -a "$NGINX_SITE" "$BACKUP_ROOT/nginx-site"
-		cp -a "$NGINX_ENABLED" "$BACKUP_ROOT/nginx-enabled"
+		cp -a "$PROXY_SITE" "$BACKUP_ROOT/proxy-site"
+		cp -a "$PROXY_ENABLED" "$BACKUP_ROOT/proxy-enabled"
 	fi
 	BACKUP_READY=1
 	systemctl stop "${WEB_SERVICE_NAME}.service" "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
@@ -464,15 +600,23 @@ done
 
 ENV_TMP="$(mktemp "$CONFIG_DIR/manager.env.XXXXXX")"
 if ((UPGRADE_MODE == 1)); then
-	awk -v mini_url="https://$APP_DOMAIN" '
-		BEGIN { found = 0 }
+	awk -v mini_url="https://$APP_DOMAIN" -v mini_proxy="$WEB_SERVER" '
+		BEGIN { url_found = 0; proxy_found = 0 }
 		/^MINI_APP_URL=/ {
-			if (!found) print "MINI_APP_URL=" mini_url
-			found = 1
+			if (!url_found) print "MINI_APP_URL=" mini_url
+			url_found = 1
+			next
+		}
+		/^MINI_APP_PROXY=/ {
+			if (!proxy_found) print "MINI_APP_PROXY=" mini_proxy
+			proxy_found = 1
 			next
 		}
 		{ print }
-		END { if (!found) print "MINI_APP_URL=" mini_url }
+		END {
+			if (!url_found) print "MINI_APP_URL=" mini_url
+			if (!proxy_found) print "MINI_APP_PROXY=" mini_proxy
+		}
 	' "$ENV_FILE" >"$ENV_TMP"
 else
 	{
@@ -481,6 +625,7 @@ else
 		printf 'MANAGER_DB_PATH=%s/manager.sqlite3\n' "$STATE_DIR"
 		printf 'BETA_ENABLED=true\nBETA_DAYS=%s\nPOLL_TIMEOUT=25\n' "$BETA_DAYS"
 		printf 'MINI_APP_URL=https://%s\n' "$APP_DOMAIN"
+		printf 'MINI_APP_PROXY=%s\n' "$WEB_SERVER"
 	} >"$ENV_TMP"
 fi
 chown "root:$SERVICE_USER" "$ENV_TMP"
@@ -562,8 +707,45 @@ WantedBy=multi-user.target
 UNIT
 chmod 0644 "$WEB_SYSTEMD_UNIT"
 
-SITE_TMP="$(mktemp /etc/nginx/sites-available/ultroid-manager.XXXXXX)"
-cat >"$SITE_TMP" <<NGINX
+SITE_TMP="$(mktemp "$(dirname -- "$PROXY_SITE")/ultroid-manager.XXXXXX")"
+if [[ "$WEB_SERVER" == apache ]]; then
+	cat >"$SITE_TMP" <<APACHE
+<VirtualHost *:80>
+    ServerName $APP_DOMAIN
+    CustomLog /dev/null combined
+    ErrorLog /var/log/apache2/ultroid-manager-error.log
+    Alias /.well-known/acme-challenge/ "$ACME_ROOT/.well-known/acme-challenge/"
+    <Directory "$ACME_ROOT/.well-known/acme-challenge/">
+        Options None
+        AllowOverride None
+        Require all granted
+    </Directory>
+    RewriteEngine On
+    RewriteCond %{REQUEST_URI} !^/\.well-known/acme-challenge/
+    RewriteRule ^ https://$APP_DOMAIN%{REQUEST_URI} [R=301,L]
+</VirtualHost>
+
+<VirtualHost *:443>
+    ServerName $APP_DOMAIN
+    CustomLog /dev/null combined
+    ErrorLog /var/log/apache2/ultroid-manager-error.log
+    SSLEngine on
+    SSLCertificateFile /etc/letsencrypt/live/$APP_DOMAIN/fullchain.pem
+    SSLCertificateKeyFile /etc/letsencrypt/live/$APP_DOMAIN/privkey.pem
+    SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1
+    Header always set Strict-Transport-Security "max-age=31536000"
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set Referrer-Policy "no-referrer"
+    LimitRequestBody 16384
+    ProxyRequests Off
+    ProxyPreserveHost On
+    RequestHeader set X-Forwarded-Proto "https"
+    ProxyPass / http://127.0.0.1:$WEB_PORT/ connectiontimeout=5 timeout=30 retry=0
+    ProxyPassReverse / http://127.0.0.1:$WEB_PORT/
+</VirtualHost>
+APACHE
+else
+	cat >"$SITE_TMP" <<NGINX
 server {
     listen 80;
     listen [::]:80;
@@ -575,7 +757,7 @@ server {
         default_type text/plain;
         try_files \$uri =404;
     }
-    location / { return 301 https://\$host\$request_uri; }
+    location / { return 301 https://$APP_DOMAIN\$request_uri; }
 }
 
 server {
@@ -610,11 +792,12 @@ server {
     }
 }
 NGINX
+fi
 chmod 0644 "$SITE_TMP"
-mv -- "$SITE_TMP" "$NGINX_SITE"
+mv -- "$SITE_TMP" "$PROXY_SITE"
 SITE_TMP=""
 SITE_CREATED=1
-nginx -t
+proxy_configtest
 
 systemctl daemon-reload
 systemctl enable --now "${SERVICE_NAME}.service" "${WEB_SERVICE_NAME}.service"
@@ -633,17 +816,14 @@ with urllib.request.urlopen('http://127.0.0.1:$WEB_PORT/healthz', timeout=3) as 
     if response.status != 200:
         raise SystemExit(1)
 PY
-systemctl reload nginx
+proxy_reload
 install -d -o root -g root -m 0755 "$RENEWAL_HOOK_DIR"
 if [[ -e "$RENEWAL_HOOK" || -L "$RENEWAL_HOOK" ]]; then
 	[[ -f "$RENEWAL_HOOK" && ! -L "$RENEWAL_HOOK" ]] || die "Unexpected Certbot deploy hook exists at $RENEWAL_HOOK."
-	grep -Fq '/usr/bin/systemctl reload nginx' "$RENEWAL_HOOK" || die "A different hook already exists at $RENEWAL_HOOK; inspect it before continuing."
+	grep -Fq "/usr/bin/systemctl reload $PROXY_SERVICE" "$RENEWAL_HOOK" || die "A different hook already exists at $RENEWAL_HOOK; inspect it before continuing."
 else
-	HOOK_TMP="$(mktemp "${RENEWAL_HOOK_DIR}/ultroid-manager-reload-nginx.XXXXXX")"
-	cat >"$HOOK_TMP" <<'HOOK'
-#!/bin/sh
-exec /usr/bin/systemctl reload nginx
-HOOK
+	HOOK_TMP="$(mktemp "${RENEWAL_HOOK_DIR}/ultroid-manager-reload.XXXXXX")"
+	printf '#!/bin/sh\nexec /usr/bin/systemctl reload %s\n' "$PROXY_SERVICE" >"$HOOK_TMP"
 	chmod 0750 "$HOOK_TMP"
 	mv -- "$HOOK_TMP" "$RENEWAL_HOOK"
 	HOOK_TMP=""
@@ -659,7 +839,12 @@ printf '  Bot:      sudo systemctl status %s\n' "$SERVICE_NAME"
 printf '  Web:      sudo systemctl status %s\n' "$WEB_SERVICE_NAME"
 printf '  Logs:     sudo journalctl -u %s -u %s -f\n' "$SERVICE_NAME" "$WEB_SERVICE_NAME"
 printf '  Config:   sudoedit %s\n' "$ENV_FILE"
-printf '  Nginx:    sudo nginx -t && sudo systemctl reload nginx\n'
+printf '  Proxy:    %s\n' "$PROXY_SERVICE"
+if [[ "$WEB_SERVER" == apache ]]; then
+	printf '  Check:    sudo apache2ctl configtest && sudo systemctl reload apache2\n'
+else
+	printf '  Check:    sudo nginx -t && sudo systemctl reload nginx\n'
+fi
 printf '  TLS:      automatic renewal is enabled by certbot.timer\n'
 printf '  Admin:    /admin, /stats, /users, /grant, /revoke, /beta on|off and the persistent keyboard\n'
 printf '  Users:    /start, /trial, /status, /id, /help and the persistent keyboard\n'

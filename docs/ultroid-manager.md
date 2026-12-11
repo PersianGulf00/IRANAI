@@ -26,7 +26,7 @@
 2. رکورد DNS نوع `A` (و در صورت استفاده `AAAA`) را به سرور اشاره بده و صبر کن نام با `getent ahosts panel.example.com` resolve شود.
 3. پورت‌های ورودی TCP **80 و 443** را در فایروال ارائه‌دهندهٔ سرور باز کن. نصب‌کننده در صورت فعال‌بودن UFW یا firewalld، ruleهای HTTP/HTTPS را هم اضافه می‌کند.
 
-نصب‌کننده رکورد DNS را خودش ایجاد یا تغییر نمی‌دهد و نمی‌تواند فایروال پنل ابری ارائه‌دهنده را تغییر دهد. گواهی TLS از Let’s Encrypt با HTTP-01 صادر می‌شود؛ بنابراین پورت 80 باید از اینترنت به همین Nginx برسد. اگر `AAAA` داری، آن هم باید به همین سرور برسد.
+نصب‌کننده رکورد DNS را خودش ایجاد یا تغییر نمی‌دهد و نمی‌تواند فایروال پنل ابری ارائه‌دهنده را تغییر دهد. گواهی TLS از Let’s Encrypt با HTTP-01 صادر می‌شود؛ بنابراین پورت 80 باید از اینترنت به reverse proxy فعال همین سرور برسد. اگر `AAAA` داری، آن هم باید به همین سرور برسد.
 
 ## نصب یا ارتقا روی Ubuntu/Debian
 
@@ -34,15 +34,16 @@
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/PersianGulf00/IRANAI/main/deploy/ultroid-manager/install-ubuntu.sh -o /tmp/install-ultroid-manager.sh
-less /tmp/install-ultroid-manager.sh  # اختیاری: مرور پیش از اجرا
 sudo bash /tmp/install-ultroid-manager.sh
 ```
 
 نصب‌کننده برای نصب تازه توکن ربات مدیریت را مخفیانه، آیدی مدیران، مدت تست، زیردامنهٔ Mini App و ایمیل اختیاری اعلان TLS را می‌پرسد. مقدار `0` برای مدت تست یعنی **بدون انقضای خودکار** تا وقتی مدیر دسترسی را لغو کند. توکن در `/etc/ultroid-manager/manager.env` با مجوز محدود نگه‌داری می‌شود؛ آن را در چت تلگرام یا Git نفرست.
 
-اگر ربات مدیریت قبلاً نصب شده باشد، همان نصب‌کننده ارتقا را تشخیص می‌دهد و **توکن، آیدی مدیران، پایگاه SQLite و تنظیمات تست را حفظ می‌کند**؛ فقط hostname عمومی را می‌پرسد و Mini App، HTTPS، Nginx و سرویس وب را اضافه می‌کند. در اولین ارتقا از نسخهٔ قدیمی که Mini App نداشت، hostname جدید را وارد کن. برای نسخه‌ای که Mini App دارد، خالی‌گذاشتن hostname مقدار قبلی را نگه می‌دارد؛ تغییر hostname درجا پشتیبانی نمی‌شود.
+اگر ربات مدیریت قبلاً نصب شده باشد، همان نصب‌کننده ارتقا را تشخیص می‌دهد و **توکن، آیدی مدیران، پایگاه SQLite و تنظیمات تست را حفظ می‌کند**؛ فقط hostname عمومی را می‌پرسد و Mini App، HTTPS، reverse proxy و سرویس وب را اضافه می‌کند. در اولین ارتقا از نسخهٔ قدیمی که Mini App نداشت، hostname جدید را وارد کن. برای نسخه‌ای که Mini App دارد، خالی‌گذاشتن hostname مقدار قبلی را نگه می‌دارد؛ تغییر hostname درجا پشتیبانی نمی‌شود.
 
-نصب‌کننده Nginx، backend وب روی `127.0.0.1:8765` و دو سرویس systemd را راه‌اندازی می‌کند. گواهی با `certbot.timer` به‌صورت خودکار تمدید می‌شود و deploy hook پس از تمدید Nginx را reload می‌کند. HTTPS عمومی فقط از طریق Nginx ارائه می‌شود؛ پورت `8765` روی اینترنت باز نمی‌شود.
+اگر Apache فعال باشد، نصب‌کننده همان را برای زیردامنه به‌کار می‌گیرد؛ در غیر این صورت از Nginx فعال استفاده می‌کند و اگر هیچ‌کدام فعال نباشند، Nginx را فقط زمانی نصب/راه‌اندازی می‌کند که پورت‌ها آزاد باشند. در حالت Apache فقط یک vhost اختصاصی اضافه و ماژول‌های لازم فعال می‌شوند؛ فایل vhost سایت‌های دیگر و خود سرویس Apache متوقف یا جایگزین نمی‌شود. اگر هر دو وب‌سرور فعال باشند، hostname از قبل در proxy انتخابی استفاده شده باشد یا پورت‌ها با سرویس دیگری تداخل داشته باشند، نصب‌کننده متوقف می‌شود و هیچ سرویسی را برای رفع تداخل خاموش نمی‌کند. Mini App موجود نیز خودکار بین Apache و Nginx جابه‌جا نمی‌شود.
+
+backend وب فقط روی `127.0.0.1:8765` گوش می‌دهد و TLS از طریق proxy انتخاب‌شده ارائه می‌شود؛ پورت `8765` را در فایروال اینترنتی باز نکن. گواهی با `certbot.timer` به‌صورت خودکار تمدید می‌شود و deploy hook همان proxy را reload می‌کند.
 
 ## راه‌اندازی دکمه‌ها در تلگرام
 
@@ -56,7 +57,7 @@ Mini App را از داخل دکمهٔ ربات باز کن؛ بازکردن URL
 
 ## احراز هویت و حریم خصوصی
 
-Mini App مقدار خام `Telegram.WebApp.initData` را به backend می‌فرستد. backend با HMAC-SHA-256 و Bot token سمت سرور امضا را اعتبارسنجی می‌کند، `auth_date` را محدود به ۲۴ ساعت اخیر می‌کند و دسترسی مدیر را با آیدی عددی سمت سرور می‌سنجد. در درخواست‌های API، initData در header ارسال می‌شود نه URL؛ access log میزبان خاموش است و log برنامه هم query string را ثبت نمی‌کند. backend فقط روی localhost گوش می‌دهد؛ Nginx TLS را terminate می‌کند.
+Mini App مقدار خام `Telegram.WebApp.initData` را به backend می‌فرستد. backend با HMAC-SHA-256 و Bot token سمت سرور امضا را اعتبارسنجی می‌کند، `auth_date` را محدود به ۲۴ ساعت اخیر می‌کند و دسترسی مدیر را با آیدی عددی سمت سرور می‌سنجد. در درخواست‌های API، initData در header ارسال می‌شود نه URL؛ access log vhost مدیر خاموش است و log برنامه هم query string را ثبت نمی‌کند. backend فقط روی localhost گوش می‌دهد؛ Apache یا Nginx TLS را terminate می‌کند.
 
 پایگاه داده فقط اطلاعات لازم برای ربات/اشتراک (آیدی عددی، نام نمایشی/نام کاربری، زمان فعالیت و وضعیت دسترسی) را نگه می‌دارد. هیچ session، login code یا رمز حساب مشتری ذخیره نمی‌شود. مشتری به VPS/SSH دسترسی نمی‌گیرد.
 
@@ -86,13 +87,43 @@ Mini App مقدار خام `Telegram.WebApp.initData` را به backend می‌�
 
 ## مدیریت سرویس و عیب‌یابی
 
+ابتدا فقط URL و proxy را از فایل تنظیمات بخوان؛ این دستور توکن ربات را نمایش نمی‌دهد:
+
 ```bash
-sudo systemctl status ultroid-manager ultroid-manager-web nginx
-sudo journalctl -u ultroid-manager -u ultroid-manager-web -f
+sudo grep -E '^MINI_APP_(URL|PROXY)=' /etc/ultroid-manager/manager.env
+```
+
+سپس وضعیت backend را بررسی کن:
+
+```bash
+sudo systemctl status ultroid-manager ultroid-manager-web
+sudo journalctl -u ultroid-manager -u ultroid-manager-web --no-pager -n 100
 sudo systemctl restart ultroid-manager ultroid-manager-web
-sudo nginx -t && sudo systemctl reload nginx
 sudo systemctl status certbot.timer
-sudoedit /etc/ultroid-manager/manager.env
+```
+
+وضعیت reverse proxy مطابق مقدار `MINI_APP_PROXY`:
+
+```bash
+sudo systemctl status apache2
+```
+
+اگر مقدار `MINI_APP_PROXY=nginx` است، به‌جای دستور بالا این را اجرا کن:
+
+```bash
+sudo systemctl status nginx
+```
+
+برای بررسی/اعمال تنظیمات هم فقط دستور proxy فعال را اجرا کن. برای Apache:
+
+```bash
+sudo apache2ctl configtest && sudo systemctl reload apache2
+```
+
+برای Nginx:
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
 ```
 
 برای بررسی backend از خود سرور:
@@ -101,12 +132,11 @@ sudoedit /etc/ultroid-manager/manager.env
 curl -fsS http://127.0.0.1:8765/healthz
 ```
 
-تنظیم Mini App در `MINI_APP_URL=https://<hostname>` ذخیره می‌شود. پس از تغییر hostname یا تنظیمات، سرویس‌ها را restart کن. اگر گواهی صادر نشد، DNS عمومی، رکورد `AAAA`، دسترسی ورودی پورت 80 و Nginx را بررسی کن:
+تنظیم Mini App در `MINI_APP_URL=https://<hostname>` و نام reverse proxy در `MINI_APP_PROXY=apache|nginx` ذخیره می‌شود. اگر گواهی صادر نشد، DNS عمومی، رکورد `AAAA`، دسترسی ورودی پورت‌های 80 و 443 و سرویس proxy انتخاب‌شده را بررسی کن:
 
 ```bash
 getent ahosts panel.example.com
-sudo nginx -t
-sudo journalctl -u nginx -u certbot --no-pager -n 100
+sudo journalctl -u certbot --no-pager -n 100
 ```
 
 فایل SQLite در `/var/lib/ultroid-manager/manager.sqlite3` است. پیش از هر تغییر دستی/حذف سرویس از آن backup بگیر. نصب‌کنندهٔ Manager به تنظیم دامنه یا TLS مربوط به نصب‌کنندهٔ جداگانهٔ Ultroid دست نمی‌زند.
