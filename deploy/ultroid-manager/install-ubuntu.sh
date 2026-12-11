@@ -19,6 +19,7 @@ ENV_TMP=""
 BOT_TOKEN=""
 ADMIN_IDS=""
 BETA_DAYS="0"
+answer=""
 
 info() { printf '[info] %s\n' "$*"; }
 warn() { printf '[warn] %s\n' "$*" >&2; }
