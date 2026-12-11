@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HTTPS-fronted Telegram Mini App backend; Nginx terminates TLS on the public domain."""
+"""HTTPS-fronted Telegram Mini App backend; Apache or Nginx terminates public TLS."""
 
 from __future__ import annotations
 
