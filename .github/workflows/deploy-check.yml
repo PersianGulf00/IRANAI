@@ -17,15 +17,19 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Bash syntax
-        run: bash -n deploy/install.sh
+      - name: Bash syntax and Ultroid manager tests
+        run: |
+          bash -n deploy/install.sh
+          bash -n deploy/ultroid-manager/install-ubuntu.sh
+          python3 -m py_compile deploy/ultroid-manager/manager_bot.py
+          python3 -m unittest discover -s deploy/ultroid-manager/tests -v
 
       - name: ShellCheck
         run: |
           if ! command -v shellcheck >/dev/null 2>&1; then
             sudo apt-get update -y && sudo apt-get install -y shellcheck
           fi
-          shellcheck -S warning deploy/install.sh
+          shellcheck -S warning deploy/install.sh deploy/ultroid-manager/install-ubuntu.sh
 
       - name: Dry-run — docker + postgres + redis + ollama + tls
         run: |

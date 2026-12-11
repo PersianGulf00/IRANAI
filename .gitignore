@@ -4,6 +4,7 @@ google_drive/
 # اسرار و وضعیت محلی (به‌خصوص نشست تلگرام Ultroid)
 .env
 **/.env
+**/*.env
 **/*.session
 **/*.session-journal
 **/localdb.json
