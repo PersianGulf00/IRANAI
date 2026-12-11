@@ -19,18 +19,35 @@ curl -fsSL https://raw.githubusercontent.com/PersianGulf00/IRANAI/main/deploy/in
 
 📖 راهنمای کامل (سناریوها، بائوتا گام‌به‌گام، Hetzner/Oracle/آروان، عیب‌یابی): [`docs/install-vps.md`](docs/install-vps.md)
 
+## نصب Ultroid روی Ubuntu (ربات سلف تلگرام)
+
+این مخزن شامل سورس Ultroid از `Ultroid-main.zip` در `src/ultroid/` و نصب‌کنندهٔ systemd در `deploy/ultroid/` است:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/PersianGulf00/IRANAI/main/deploy/ultroid/install-ubuntu.sh -o /tmp/install-ultroid.sh
+less /tmp/install-ultroid.sh  # مرور اختیاری اسکریپت
+sudo bash /tmp/install-ultroid.sh
+```
+
+نصب‌کننده سورس را به‌صورت sparse از GitHub می‌گیرد، دامنه را فقط برای اطلاع می‌پرسد و DNS/HTTPS یا پورت ورودی را تغییر نمی‌دهد. برای راهنمای کامل، مقادیر لازم و نکات امنیتی: [`docs/ultroid-ubuntu.md`](docs/ultroid-ubuntu.md).
+
 ## ساختار مخزن
 
 ```
 .
 ├── deploy/
-│   ├── install.sh             # نصب‌کننده‌ی تک‌فایلی (docker | native | baota)
-│   └── env.example            # مرجع متغیرهای محیطی
+│   ├── install.sh             # نصب‌کننده‌ی تک‌فایلی Open WebUI
+│   ├── env.example            # مرجع متغیرهای محیطی Open WebUI
+│   └── ultroid/
+│       ├── install-ubuntu.sh  # نصب Ultroid + سرویس systemd
+│       └── session_wizard.py  # ورود محلی امن برای ساخت StringSession
 ├── docs/
-│   ├── install-vps.md         # راهنمای نصب روی VPS و بائوتا
-│   └── open-webui-review.md   # بررسی کامل سورس (معماری، قابلیت‌ها، لایسنس، فارسی/RTL)
+│   ├── install-vps.md         # راهنمای نصب Open WebUI روی VPS و بائوتا
+│   ├── open-webui-review.md   # بررسی سورس Open WebUI
+│   └── ultroid-ubuntu.md      # راهنمای نصب و امنیت Ultroid
 └── src/
-    └── open-webui-main/       # سورس کامل و بازشده‌ی Open WebUI 0.14.0
+    ├── open-webui-main/       # سورس Open WebUI 0.14.0
+    └── ultroid/               # سورس Ultroid UserBot (AGPL-3.0-or-later)
         ├── backend/           # FastAPI + SQLAlchemy + Alembic (۳۶۰ فایل پایتون)
         ├── src/               # SvelteKit + Svelte 5 + Tailwind 4 (۸۹۳ کامپوننت)
         ├── static/            # assets، pyodide، swagger
