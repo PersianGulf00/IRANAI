@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from manager_bot import (
     ConfigurationError,
     ManagerBot,
+    PollingService,
     Settings,
     Store,
     TelegramAPI,
@@ -27,6 +28,10 @@ class FakeAPI:
 
     def call(self, method, payload=None):
         self.calls.append((method, payload or {}))
+        if method == "getMe":
+            return {"username": "manager_test_bot"}
+        if method == "getWebhookInfo":
+            return {"url": ""}
         return None
 
     def messages(self):
@@ -129,6 +134,18 @@ class ManagerBotTests(unittest.TestCase):
         self.bot.handle_update(self.message_update(1008, "/trial"))
         self.assertIn("وضعیت شما: تست رایگان فعال", self.api.messages()[-1]["text"])
 
+    def test_user_keyboard_button_starts_trial_and_reappears_on_reply(self):
+        self.bot.handle_update(self.message_update(1005, "🎁 شروع تست رایگان"))
+        self.assertEqual(self.store.get_subscription(1005)["status"], "beta")
+        markup = self.api.messages()[-1]["reply_markup"]
+        self.assertTrue(markup["is_persistent"])
+        self.assertIn("📊 وضعیت اشتراک", [button["text"] for row in markup["keyboard"] for button in row])
+
+    def test_non_admin_cannot_use_admin_keyboard_action(self):
+        self.bot.handle_update(self.message_update(1006, "➕ فعال‌سازی دسترسی"))
+        self.assertNotIn(1006, self.bot.pending_admin_actions)
+        self.assertIn("فقط برای مدیر", self.api.messages()[-1]["text"])
+
     def test_user_id_command(self):
         self.bot.handle_update(self.message_update(1007, "/id"))
         self.assertIn("1007", self.api.messages()[-1]["text"])
@@ -158,12 +175,89 @@ class ManagerBotTests(unittest.TestCase):
             "MANAGER_DB_PATH": "/tmp/manager-test.sqlite3",
             "BETA_ENABLED": "true",
             "BETA_DAYS": "0",
+            "MINI_APP_URL": "https://panel.example.com",
         }
         with patch.dict(os.environ, env, clear=True):
             settings = Settings.from_env()
         self.assertEqual(settings.admin_ids, frozenset({42, 73}))
         self.assertEqual(settings.beta_days, 0)
         self.assertTrue(settings.beta_enabled)
+        self.assertEqual(settings.mini_app_url, "https://panel.example.com")
+
+    def test_settings_reject_non_https_or_non_subdomain_mini_app_url(self):
+        env = {
+            "MANAGER_BOT_TOKEN": "123456:" + "A" * 30,
+            "MANAGER_ADMIN_IDS": "42",
+            "MINI_APP_URL": "http://panel.example.com",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(ConfigurationError):
+                Settings.from_env()
+        for invalid_url in (
+            "https://example.com",
+            "https://panel.example.com:8443",
+            "https://panel.example.com/another-path",
+        ):
+            env["MINI_APP_URL"] = invalid_url
+            with patch.dict(os.environ, env, clear=True):
+                with self.subTest(url=invalid_url), self.assertRaises(ConfigurationError):
+                    Settings.from_env()
+
+    def test_reply_keyboard_is_persistent_and_role_specific(self):
+        settings = Settings(
+            bot_token=self.settings.bot_token,
+            admin_ids=self.settings.admin_ids,
+            db_path=self.db_path,
+            mini_app_url="https://panel.example.com",
+        )
+        bot = ManagerBot(settings, self.store, self.api)
+        client_keyboard = bot._buttons(1009)
+        admin_keyboard = bot._buttons(42)
+        self.assertTrue(client_keyboard["is_persistent"])
+        client_buttons = [button for row in client_keyboard["keyboard"] for button in row]
+        admin_buttons = [button for row in admin_keyboard["keyboard"] for button in row]
+        self.assertTrue(any(button.get("web_app", {}).get("url") == settings.mini_app_url for button in client_buttons))
+        self.assertFalse(any(button.get("text") == "📈 آمار سامانه" for button in client_buttons))
+        self.assertTrue(any(button.get("text") == "📈 آمار سامانه" for button in admin_buttons))
+        self.assertTrue(any(button.get("text") == "➕ فعال‌سازی دسترسی" for button in admin_buttons))
+        self.assertTrue(any(button.get("text") == "➖ لغو دسترسی" for button in admin_buttons))
+        self.assertTrue(any(button.get("text") == "🧩 پنل مدیریت" for button in admin_buttons))
+
+    def test_admin_keyboard_grant_and_revoke_actions_prompt_for_ids(self):
+        self.bot.handle_update(self.message_update(42, "➕ فعال‌سازی دسترسی", username="owner"))
+        self.assertEqual(self.bot.pending_admin_actions[42], "grant")
+        self.bot.handle_update(self.message_update(42, "2010 7", username="owner"))
+        self.assertNotIn(42, self.bot.pending_admin_actions)
+        self.assertEqual(self.store.get_subscription(2010)["status"], "active")
+
+        self.bot.handle_update(self.message_update(42, "➖ لغو دسترسی", username="owner"))
+        self.assertEqual(self.bot.pending_admin_actions[42], "revoke")
+        self.bot.handle_update(self.message_update(42, "2010", username="owner"))
+        self.assertNotIn(42, self.bot.pending_admin_actions)
+        self.assertEqual(self.store.get_subscription(2010)["status"], "revoked")
+
+    def test_polling_service_registers_mini_app_menu_button(self):
+        settings = Settings(
+            bot_token=self.settings.bot_token,
+            admin_ids=self.settings.admin_ids,
+            db_path=self.db_path,
+            mini_app_url="https://panel.example.com",
+        )
+        bot = ManagerBot(settings, self.store, self.api)
+        PollingService(settings, self.store, self.api, bot).prepare()
+        menu_calls = [payload for method, payload in self.api.calls if method == "setChatMenuButton"]
+        self.assertEqual(menu_calls[0]["menu_button"]["type"], "web_app")
+        self.assertEqual(
+            menu_calls[0]["menu_button"]["web_app"]["url"], settings.mini_app_url
+        )
+
+    def test_persistent_admin_keyboard_buttons_run_admin_actions(self):
+        self.bot.handle_update(self.message_update(42, "🚫 بستن ثبت‌نام تست", username="owner"))
+        self.assertFalse(self.store.beta_enabled(True))
+        self.assertIn("ثبت‌نام تست رایگان بسته شد", self.api.messages()[-1]["text"])
+        markup = self.api.messages()[-1]["reply_markup"]
+        self.assertTrue(markup["is_persistent"])
+        self.assertIn("✅ بازکردن ثبت‌نام تست", [button["text"] for row in markup["keyboard"] for button in row])
 
 
 if __name__ == "__main__":

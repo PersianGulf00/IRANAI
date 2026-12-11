@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#111827">
+    <title>پنل Ultroid</title>
+    <link rel="stylesheet" href="/style.css">
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <div class="ambient ambient-one"></div>
+    <div class="ambient ambient-two"></div>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand-mark" aria-hidden="true">U</div>
+        <div class="brand-copy">
+          <span class="eyebrow">ULTROID · BETA</span>
+          <h1>پنل کاربری</h1>
+        </div>
+        <button class="icon-button" id="refresh-button" type="button" aria-label="بروزرسانی">↻</button>
+      </header>
+
+      <div id="toast" class="toast" role="status" aria-live="polite"></div>
+      <section id="loading" class="card loading-card">
+        <span class="spinner" aria-hidden="true"></span>
+        <p>در حال دریافت اطلاعات امن از تلگرام…</p>
+      </section>
+      <section id="auth-error" class="card error-card hidden">
+        <div class="error-icon">!</div>
+        <h2>پنل را از داخل تلگرام باز کن</h2>
+        <p>برای شناسایی امن حساب، این صفحه باید از دکمهٔ پنل در ربات مدیریت باز شود.</p>
+      </section>
+
+      <div id="app-content" class="hidden">
+        <section class="welcome-card">
+          <div>
+            <span class="eyebrow">خوش آمدی</span>
+            <h2><span id="profile-name">کاربر</span></h2>
+            <p>از اینجا وضعیت دسترسی آزمایشی‌ات را ببین.</p>
+          </div>
+          <div class="telegram-avatar" id="avatar" aria-hidden="true">U</div>
+        </section>
+
+        <section class="section-heading">
+          <div>
+            <span class="eyebrow">حساب شما</span>
+            <h2>وضعیت سرویس</h2>
+          </div>
+          <span id="status-pill" class="status-pill">در حال بررسی</span>
+        </section>
+
+        <section class="metrics-grid">
+          <article class="metric-card">
+            <span class="metric-label">طرح</span>
+            <strong id="plan-value">—</strong>
+            <span class="metric-foot">نسخهٔ آزمایشی رایگان</span>
+          </article>
+          <article class="metric-card">
+            <span class="metric-label">اعتبار تا</span>
+            <strong id="expiry-value">—</strong>
+            <span id="expiry-foot" class="metric-foot">پس از فعال‌سازی نمایش داده می‌شود</span>
+          </article>
+        </section>
+
+        <section class="action-card">
+          <div class="action-copy">
+            <span class="eyebrow">بدون پرداخت در دورهٔ تست</span>
+            <h2>آمادهٔ شروعی؟</h2>
+            <p>تست رایگان را فعال کن یا وضعیت دسترسی‌ات را تازه‌سازی کن.</p>
+          </div>
+          <div class="action-row">
+            <button id="trial-button" class="button primary" type="button">🎁 شروع تست رایگان</button>
+            <button id="status-button" class="button secondary" type="button">بروزرسانی وضعیت</button>
+          </div>
+        </section>
+
+        <section id="admin-panel" class="admin-panel hidden">
+          <div class="section-heading admin-heading">
+            <div>
+              <span class="eyebrow">فقط مدیر سامانه</span>
+              <h2>مدیریت کاربران</h2>
+            </div>
+            <button id="beta-toggle" class="button secondary compact" type="button">ثبت‌نام تست</button>
+          </div>
+
+          <div class="admin-stats">
+            <div class="stat-card"><span>کل کاربران</span><strong id="stat-users">0</strong></div>
+            <div class="stat-card"><span>فعال</span><strong id="stat-active">0</strong></div>
+            <div class="stat-card"><span>تست رایگان</span><strong id="stat-beta">0</strong></div>
+            <div class="stat-card"><span>منقضی / لغو</span><strong id="stat-inactive">0</strong></div>
+          </div>
+
+          <form id="grant-form" class="admin-form">
+            <h3>فعال‌سازی دسترسی</h3>
+            <div class="form-row">
+              <label>آیدی عددی کاربر<input name="user_id" inputmode="numeric" type="number" min="1" required placeholder="مثلاً 123456789"></label>
+              <label>مدت به روز<input name="days" inputmode="numeric" type="number" min="0" max="36500" value="0" required></label>
+            </div>
+            <button class="button primary" type="submit">فعال‌سازی</button>
+            <small>عدد ۰ یعنی بدون تاریخ انقضا.</small>
+          </form>
+
+          <form id="revoke-form" class="admin-form revoke-form">
+            <h3>لغو دسترسی</h3>
+            <div class="form-row">
+              <label>آیدی عددی کاربر<input name="user_id" inputmode="numeric" type="number" min="1" required placeholder="آیدی کاربر"></label>
+              <button class="button danger" type="submit">لغو دسترسی</button>
+            </div>
+          </form>
+
+          <div class="users-heading">
+            <h3>کاربران اخیر</h3>
+            <div class="pagination">
+              <button id="page-prev" class="icon-button small" type="button" aria-label="صفحه قبل">→</button>
+              <span id="page-label">۱</span>
+              <button id="page-next" class="icon-button small" type="button" aria-label="صفحه بعد">←</button>
+            </div>
+          </div>
+          <div id="user-list" class="user-list"><p class="muted">فهرست هنوز بارگذاری نشده.</p></div>
+        </section>
+
+        <section class="notice-card">
+          <span class="notice-icon">i</span>
+          <p>این نسخه تستی، ثبت‌نام و وضعیت دسترسی را مدیریت می‌کند. نصب خودکار UserBot مشتری و پرداخت هنوز فعال نیست. رمز، کد ورود یا نشست تلگرام را برای کسی نفرست.</p>
+        </section>
+      </div>
+
+      <footer class="footer">Ultroid Manager · Free beta</footer>
+    </main>
+  </body>
+</html>

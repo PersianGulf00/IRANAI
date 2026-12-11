@@ -21,8 +21,9 @@ jobs:
         run: |
           bash -n deploy/install.sh
           bash -n deploy/ultroid-manager/install-ubuntu.sh
-          python3 -m py_compile deploy/ultroid-manager/manager_bot.py
+          python3 -m py_compile deploy/ultroid-manager/manager_bot.py deploy/ultroid-manager/web_server.py
           python3 -m unittest discover -s deploy/ultroid-manager/tests -v
+          node --check deploy/ultroid-manager/web/app.js
 
       - name: ShellCheck
         run: |

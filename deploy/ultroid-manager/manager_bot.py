@@ -21,11 +21,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 LOG = logging.getLogger("ultroid_manager")
 BOT_TOKEN_RE = re.compile(r"^[0-9]{5,}:[A-Za-z0-9_-]{20,}$")
 ACTIVE_STATUSES = ("beta", "active")
 MAX_DAYS = 36_500
+MAX_USER_ID = 9_223_372_036_854_775_807
 
 
 class ConfigurationError(ValueError):
@@ -57,9 +59,12 @@ def parse_admin_ids(raw: str) -> frozenset[int]:
         raise ConfigurationError("MANAGER_ADMIN_IDS must contain at least one numeric Telegram user ID")
     ids: set[int] = set()
     for value in values:
-        if not value.isdigit() or int(value) <= 0:
-            raise ConfigurationError("MANAGER_ADMIN_IDS must be comma-separated positive numeric IDs")
-        ids.add(int(value))
+        if not value.isascii() or not value.isdigit() or len(value) > 19:
+            raise ConfigurationError("MANAGER_ADMIN_IDS must contain positive 64-bit numeric IDs")
+        user_id = int(value)
+        if not 0 < user_id <= MAX_USER_ID:
+            raise ConfigurationError("MANAGER_ADMIN_IDS must contain positive 64-bit numeric IDs")
+        ids.add(user_id)
     return frozenset(ids)
 
 
@@ -82,6 +87,7 @@ class Settings:
     beta_enabled: bool = True
     beta_days: int = 0
     poll_timeout: int = 25
+    mini_app_url: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -100,6 +106,36 @@ class Settings:
         if not 1 <= poll_timeout <= 50:
             raise ConfigurationError("POLL_TIMEOUT must be between 1 and 50 seconds")
 
+        mini_app_url = os.environ.get("MINI_APP_URL", "").strip().rstrip("/")
+        if mini_app_url:
+            try:
+                parsed_url = urlsplit(mini_app_url)
+                hostname = parsed_url.hostname or ""
+            except ValueError as exc:
+                raise ConfigurationError("MINI_APP_URL is not a valid HTTPS URL") from exc
+            valid_hostname = re.fullmatch(
+                r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+                r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?",
+                hostname,
+            )
+            hostname_labels = hostname.split(".")
+            if (
+                parsed_url.scheme != "https"
+                or not hostname
+                or len(hostname) > 253
+                or len(hostname_labels) < 3
+                or len(hostname_labels[-1]) < 2
+                or not any(character.isalpha() for character in hostname_labels[-1])
+                or not valid_hostname
+                or parsed_url.netloc.lower() != hostname.lower()
+                or parsed_url.username
+                or parsed_url.password
+                or parsed_url.path not in {"", "/"}
+                or parsed_url.query
+                or parsed_url.fragment
+            ):
+                raise ConfigurationError("MINI_APP_URL must be an HTTPS hostname URL without a port, path, or query")
+
         return cls(
             bot_token=token,
             admin_ids=admin_ids,
@@ -107,6 +143,7 @@ class Settings:
             beta_enabled=parse_bool("BETA_ENABLED", os.environ.get("BETA_ENABLED"), True),
             beta_days=beta_days,
             poll_timeout=poll_timeout,
+            mini_app_url=mini_app_url,
         )
 
 
@@ -158,8 +195,8 @@ class Store:
         self.connection.close()
 
     def ensure_user(self, user_id: int, username: str = "", first_name: str = "") -> None:
-        if user_id <= 0:
-            raise ValueError("Telegram user ID must be positive")
+        if not 0 < user_id <= MAX_USER_ID:
+            raise ValueError("Telegram user ID must be a positive 64-bit integer")
         now = timestamp()
         self.connection.execute(
             """
@@ -227,8 +264,8 @@ class Store:
         return self.get_subscription(user_id), "granted"
 
     def grant(self, user_id: int, days: int, granted_by: int) -> dict[str, Any]:
-        if user_id <= 0:
-            raise ValueError("Target Telegram ID must be positive")
+        if not 0 < user_id <= MAX_USER_ID:
+            raise ValueError("Target Telegram ID must be a positive 64-bit integer")
         if not 0 <= days <= MAX_DAYS:
             raise ValueError(f"Days must be between 0 and {MAX_DAYS}; 0 means no expiry")
         self.ensure_user(user_id)
@@ -360,6 +397,7 @@ class ManagerBot:
         self.settings = settings
         self.store = store
         self.api = api
+        self.pending_admin_actions: dict[int, str] = {}
 
     @staticmethod
     def _user_from_update(update: dict[str, Any]) -> dict[str, Any] | None:
@@ -391,17 +429,38 @@ class ManagerBot:
 
     def _send(self, chat_id: int, text: str, reply_markup: dict[str, Any] | None = None) -> None:
         payload: dict[str, Any] = {"chat_id": chat_id, "text": text[:4096]}
-        if reply_markup:
-            payload["reply_markup"] = reply_markup
+        payload["reply_markup"] = reply_markup if reply_markup is not None else self._buttons(chat_id)
         self.api.call("sendMessage", payload)
 
-    def _buttons(self) -> dict[str, Any]:
-        return {
-            "inline_keyboard": [
-                [{"text": "شروع تست رایگان", "callback_data": "beta_start"}],
-                [{"text": "وضعیت من", "callback_data": "my_status"}],
-                [{"text": "راهنما", "callback_data": "help"}],
+    def _buttons(self, user_id: int) -> dict[str, Any]:
+        is_admin = user_id in self.settings.admin_ids
+        keyboard: list[list[dict[str, Any]]] = []
+        if self.settings.mini_app_url:
+            title = "🧩 پنل مدیریت" if is_admin else "🧩 پنل من"
+            keyboard.append(
+                [{"text": title, "web_app": {"url": self.settings.mini_app_url}}]
+            )
+        if is_admin:
+            beta_is_open = self.store.beta_enabled(self.settings.beta_enabled)
+            beta_title = "🚫 بستن ثبت‌نام تست" if beta_is_open else "✅ بازکردن ثبت‌نام تست"
+            keyboard.extend(
+                [
+                    [{"text": "📈 آمار سامانه"}, {"text": "👥 فهرست کاربران"}],
+                    [{"text": "➕ فعال‌سازی دسترسی"}, {"text": "➖ لغو دسترسی"}],
+                    [{"text": "⚙️ راهنمای مدیر"}, {"text": beta_title}],
+                ]
+            )
+        keyboard.extend(
+            [
+                [{"text": "🎁 شروع تست رایگان"}, {"text": "📊 وضعیت اشتراک"}],
+                [{"text": "🆔 آیدی من"}, {"text": "❔ راهنما"}],
             ]
+        )
+        return {
+            "keyboard": keyboard,
+            "resize_keyboard": True,
+            "is_persistent": True,
+            "input_field_placeholder": "یکی از گزینه‌های پایین را انتخاب کنید",
         }
 
     def _ensure_user(self, user: dict[str, Any]) -> int:
@@ -461,7 +520,7 @@ class ManagerBot:
             message = self._subscription_text(user_id)
         else:
             message = "این حساب قبلاً از تست رایگان استفاده کرده یا دسترسی آن لغو شده است. برای بررسی با مدیریت تماس بگیرید."
-        self._send(chat_id, message, self._buttons())
+        self._send(chat_id, message)
 
     def _help_text(self, user_id: int) -> str:
         text = (
@@ -471,9 +530,12 @@ class ManagerBot:
             "/status — وضعیت دسترسی\n"
             "/id — نمایش آیدی عددی تلگرام شما\n"
             "/help — راهنما\n\n"
-            "این نسخه فقط مدیریت دسترسی آزمایشی را انجام می‌دهد؛ نصب خودکار UserBot و Mini App هنوز فعال نشده‌اند.\n"
+            "این نسخه ثبت‌نام تست و وضعیت دسترسی را مدیریت می‌کند؛ نصب خودکار UserBot مشتری هنوز فعال نیست.\n"
             "توکن، کد ورود یا StringSession حساب تلگرام را در این ربات نفرستید."
         )
+        if self.settings.mini_app_url:
+            panel_name = "پنل مدیریت" if user_id in self.settings.admin_ids else "پنل من"
+            text += f"\nپنل کامل‌تر از دکمهٔ «🧩 {panel_name}» پایین صفحه باز می‌شود."
         if user_id in self.settings.admin_ids:
             text += (
                 "\n\nدستورهای مدیر:\n"
@@ -544,11 +606,19 @@ class ManagerBot:
             self._admin_users(chat_id, args)
             return
         if command == "grant":
-            if len(args) != 2 or not args[0].isdigit() or not args[1].isdigit():
+            if (
+                len(args) != 2
+                or not args[0].isascii()
+                or not args[0].isdigit()
+                or len(args[0]) > 19
+                or not args[1].isascii()
+                or not args[1].isdigit()
+                or len(args[1]) > 5
+            ):
                 self._send(chat_id, "فرمت: /grant <telegram_user_id> <days> — مقدار 0 یعنی بدون تاریخ انقضا")
                 return
             target_id, days = int(args[0]), int(args[1])
-            if target_id <= 0 or days > MAX_DAYS:
+            if not 0 < target_id <= MAX_USER_ID or days > MAX_DAYS:
                 self._send(chat_id, f"آیدی باید مثبت و days بین 0 تا {MAX_DAYS} باشد.")
                 return
             self.store.grant(target_id, days, admin_id)
@@ -556,7 +626,13 @@ class ManagerBot:
             self._send(chat_id, f"دسترسی برای {target_id} فعال شد ({expiry}).")
             return
         if command == "revoke":
-            if len(args) != 1 or not args[0].isdigit() or int(args[0]) <= 0:
+            if (
+                len(args) != 1
+                or not args[0].isascii()
+                or not args[0].isdigit()
+                or len(args[0]) > 19
+                or not 0 < int(args[0]) <= MAX_USER_ID
+            ):
                 self._send(chat_id, "فرمت: /revoke <telegram_user_id>")
                 return
             target_id = int(args[0])
@@ -598,14 +674,80 @@ class ManagerBot:
             if action == "beta_start":
                 self._start_trial(user, chat_id)
             elif action == "my_status":
-                self._send(chat_id, self._subscription_text(user_id), self._buttons())
+                self._send(chat_id, self._subscription_text(user_id))
             elif action == "help":
-                self._send(chat_id, self._help_text(user_id), self._buttons())
+                self._send(chat_id, self._help_text(user_id))
             return
 
         text = str(event["text"] or "").strip()
+        keyboard_texts = {
+            "🎁 شروع تست رایگان",
+            "📊 وضعیت اشتراک",
+            "🆔 آیدی من",
+            "❔ راهنما",
+            "📈 آمار سامانه",
+            "👥 فهرست کاربران",
+            "➕ فعال‌سازی دسترسی",
+            "➖ لغو دسترسی",
+            "⚙️ راهنمای مدیر",
+            "🚫 بستن ثبت‌نام تست",
+            "✅ بازکردن ثبت‌نام تست",
+        }
+        pending_action = self.pending_admin_actions.get(user_id)
+        if pending_action and text == "/cancel":
+            self.pending_admin_actions.pop(user_id, None)
+            self._send(chat_id, "عملیات مدیر لغو شد.")
+            return
+        if pending_action and not text.startswith("/") and text not in keyboard_texts:
+            self.pending_admin_actions.pop(user_id, None)
+            self._admin_command(chat_id, pending_action, text.split(), user_id)
+            return
+        if pending_action and (text.startswith("/") or text in keyboard_texts):
+            self.pending_admin_actions.pop(user_id, None)
+
+        if text == "🎁 شروع تست رایگان":
+            self._start_trial(user, chat_id)
+            return
+        if text == "📊 وضعیت اشتراک":
+            self._send(chat_id, self._subscription_text(user_id))
+            return
+        if text == "🆔 آیدی من":
+            self._send(chat_id, f"آیدی عددی تلگرام شما: {user_id}")
+            return
+        if text == "❔ راهنما":
+            self._send(chat_id, self._help_text(user_id))
+            return
+        if text in {"➕ فعال‌سازی دسترسی", "➖ لغو دسترسی"}:
+            if user_id not in self.settings.admin_ids:
+                self._send(chat_id, "این گزینه فقط برای مدیر سامانه است.")
+            elif text == "➕ فعال‌سازی دسترسی":
+                self.pending_admin_actions[user_id] = "grant"
+                self._send(chat_id, "برای فعال‌سازی، آیدی عددی و تعداد روز را با فاصله بفرستید؛ نمونه: 123456789 30. عدد 0 یعنی بدون انقضا. /cancel برای لغو.")
+            else:
+                self.pending_admin_actions[user_id] = "revoke"
+                self._send(chat_id, "آیدی عددی کاربری را که باید دسترسی‌اش لغو شود بفرستید. /cancel برای لغو.")
+            return
+        admin_buttons = {
+            "📈 آمار سامانه": ("stats", []),
+            "👥 فهرست کاربران": ("users", ["1"]),
+            "⚙️ راهنمای مدیر": ("admin", []),
+        }
+        if text in admin_buttons:
+            if user_id not in self.settings.admin_ids:
+                self._send(chat_id, "این گزینه فقط برای مدیر سامانه است.")
+            else:
+                command, args = admin_buttons[text]
+                self._admin_command(chat_id, command, args, user_id)
+            return
+        if text in {"🚫 بستن ثبت‌نام تست", "✅ بازکردن ثبت‌نام تست"}:
+            if user_id not in self.settings.admin_ids:
+                self._send(chat_id, "این گزینه فقط برای مدیر سامانه است.")
+            else:
+                enabled = self.store.beta_enabled(self.settings.beta_enabled)
+                self._admin_command(chat_id, "beta", ["off" if enabled else "on"], user_id)
+            return
         if not text.startswith("/"):
-            self._send(chat_id, "برای دیدن گزینه‌ها /start را بزنید.", self._buttons())
+            self._send(chat_id, "یکی از دکمه‌های پایین را انتخاب کنید یا /help را بزنید.")
             return
         command_parts = text.split()
         command = command_parts[0].split("@", 1)[0][1:].lower()
@@ -621,22 +763,22 @@ class ManagerBot:
                 message = "به نسخهٔ آزمایشی مدیریت Ultroid خوش آمدید. برای فعال‌کردن تست رایگان دکمهٔ زیر را بزنید."
             else:
                 message = "ثبت‌نام تست رایگان فعلاً بسته است."
-            self._send(chat_id, message, self._buttons())
+            self._send(chat_id, message)
         elif command in {"trial", "beta"} and (command == "trial" or not args):
             self._start_trial(user, chat_id)
         elif command == "status":
-            self._send(chat_id, self._subscription_text(user_id), self._buttons())
+            self._send(chat_id, self._subscription_text(user_id))
         elif command in {"id", "whoami"}:
             self._send(chat_id, f"آیدی عددی تلگرام شما: {user_id}")
         elif command == "help":
-            self._send(chat_id, self._help_text(user_id), self._buttons())
+            self._send(chat_id, self._help_text(user_id))
         elif command in {"admin", "stats", "users", "grant", "revoke", "beta"}:
             if user_id not in self.settings.admin_ids:
                 self._send(chat_id, "این دستور فقط برای مدیر سامانه است.")
             else:
                 self._admin_command(chat_id, command, args, user_id)
         else:
-            self._send(chat_id, "دستور شناخته نشد. /help را بزنید.", self._buttons())
+            self._send(chat_id, "دستور شناخته نشد. /help را بزنید.")
 
 
 class PollingService:
@@ -664,6 +806,20 @@ class PollingService:
             self.api.call("setMyCommands", {"commands": commands})
         except TelegramAPIError:
             LOG.warning("Could not register the command menu; polling will continue")
+        if self.settings.mini_app_url:
+            try:
+                self.api.call(
+                    "setChatMenuButton",
+                    {
+                        "menu_button": {
+                            "type": "web_app",
+                            "text": "پنل",
+                            "web_app": {"url": self.settings.mini_app_url},
+                        }
+                    },
+                )
+            except TelegramAPIError:
+                LOG.warning("Could not set the Mini App menu button; the reply-keyboard button remains available")
         LOG.info("Manager bot is ready as @%s", clean_text(me.get("username", "bot"), 32))
 
     def run(self) -> None:

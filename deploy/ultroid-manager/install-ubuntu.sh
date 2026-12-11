@@ -1,24 +1,52 @@
 #!/usr/bin/env bash
-# Install the Ultroid free-beta management bot on Ubuntu/Debian.
-# This service manages access records only; it does not provision customer UserBots.
+# Install or upgrade the Ultroid free-beta manager and its Telegram Mini App on Ubuntu/Debian.
+# Customers never receive VPS/SSH access. This service manages entitlements; it does not provision UserBots.
 set -Eeuo pipefail
 umask 077
 
 SERVICE_USER="ultroid-manager"
 SERVICE_NAME="ultroid-manager"
+WEB_SERVICE_NAME="ultroid-manager-web"
 INSTALL_DIR="/opt/ultroid-manager"
 STATE_DIR="/var/lib/ultroid-manager"
 CONFIG_DIR="/etc/ultroid-manager"
 ENV_FILE="${CONFIG_DIR}/manager.env"
 SYSTEMD_UNIT="/etc/systemd/system/${SERVICE_NAME}.service"
+WEB_SYSTEMD_UNIT="/etc/systemd/system/${WEB_SERVICE_NAME}.service"
+NGINX_SITE="/etc/nginx/sites-available/ultroid-manager.conf"
+NGINX_ENABLED="/etc/nginx/sites-enabled/ultroid-manager.conf"
+ACME_ROOT="/var/www/letsencrypt"
+RENEWAL_HOOK_DIR="/etc/letsencrypt/renewal-hooks/deploy"
+RENEWAL_HOOK="${RENEWAL_HOOK_DIR}/ultroid-manager-reload-nginx"
+WEB_PORT="8765"
 REPO_URL="https://github.com/PersianGulf00/IRANAI.git"
 REF="${ULTROID_MANAGER_REF:-main}"
 SOURCE_DIR=""
 TMP_ROOT=""
+BACKUP_ROOT=""
 ENV_TMP=""
+SITE_TMP=""
+HOOK_TMP=""
 BOT_TOKEN=""
 ADMIN_IDS=""
 BETA_DAYS="0"
+APP_DOMAIN=""
+TLS_EMAIL=""
+EXISTING_APP_DOMAIN=""
+UPGRADE_MODE=0
+BACKUP_READY=0
+INSTALL_COMPLETE=0
+SITE_CREATED=0
+RENEW_HOOK_CREATED=0
+ORIGINAL_SITE_EXISTS=0
+USER_CREATED=0
+STATE_CREATED=0
+INSTALL_DIR_CREATED=0
+CONFIG_DIR_CREATED=0
+BOT_UNIT_CREATED=0
+WEB_UNIT_CREATED=0
+OLD_BOT_ACTIVE=0
+OLD_WEB_ACTIVE=0
 answer=""
 
 info() { printf '[info] %s\n' "$*"; }
@@ -28,15 +56,19 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
 	cat <<'USAGE'
-Ultroid Manager — free beta management bot installer
+Ultroid Manager — free beta bot + Telegram Mini App installer
 
 Usage:
   sudo bash deploy/ultroid-manager/install-ubuntu.sh [--ref REF] [--help]
 
-The installer asks for a dedicated BotFather token and one or more numeric admin IDs.
-Beta access is free. BETA_DAYS=0 means no automatic expiry until an admin revokes it.
-This version stores Telegram IDs and access status only; it does not accept customer
-BotFather tokens, MTProto StringSessions, phone numbers, login codes, or passwords.
+The installer asks for a public subdomain, configures Nginx and Let's Encrypt HTTPS,
+and installs the Mini App backend on localhost. DNS must already point to this server;
+ports 80/tcp and 443/tcp must be reachable. The installer does not change DNS records.
+
+A dedicated BotFather token and one or more numeric manager IDs are requested only on
+first install. On an existing manager installation, the token, IDs, database, and beta
+settings are preserved while the web panel is added/upgraded. Customer secrets are
+never requested. BETA_DAYS=0 means no automatic expiry until an admin revokes access.
 USAGE
 }
 
@@ -61,17 +93,18 @@ if ((EUID != 0)); then
 fi
 have apt-get || die "This installer requires Ubuntu/Debian with apt-get."
 have systemctl || die "systemd is required."
+have python3 || die "Python 3 is required."
 [[ -r /etc/os-release ]] || die "Cannot identify the operating system."
 # shellcheck disable=SC1091
 . /etc/os-release
 if [[ "${ID:-}" != ubuntu && "${ID:-}" != debian && " ${ID_LIKE:-} " != *" debian "* ]]; then
 	die "Only Ubuntu/Debian is supported by this installer."
 fi
-
-[[ ! -e "$INSTALL_DIR" ]] || die "$INSTALL_DIR already exists; refusing to overwrite it."
-[[ ! -e "$ENV_FILE" ]] || die "$ENV_FILE already exists; refusing to overwrite it."
-[[ ! -e "$SYSTEMD_UNIT" ]] || die "$SYSTEMD_UNIT already exists; refusing to overwrite it."
-! id -u "$SERVICE_USER" >/dev/null 2>&1 || die "System user '$SERVICE_USER' already exists; inspect the existing installation first."
+python3 - <<'PY' || die "Python 3.10 or newer is required."
+import sys
+if sys.version_info < (3, 10):
+    raise SystemExit(1)
+PY
 
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
 	SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -97,65 +130,365 @@ read_secret() {
 	printf -v "$target" '%s' "$value"
 }
 
+valid_domain() {
+	local domain="$1" tld="${1##*.}"
+	[[ ${#domain} -le 253 && "$domain" == *.*.* ]] || return 1
+	[[ "$domain" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.){2,}[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || return 1
+	[[ ${#tld} -ge 2 && "$tld" =~ [A-Za-z] ]] || return 1
+}
+
+valid_admin_ids() {
+	python3 - "$1" <<'PY'
+import sys
+
+try:
+    ids = sys.argv[1].split(',')
+    if not ids or any(not value.isascii() or not value.isdigit() or len(value) > 19 for value in ids):
+        raise ValueError
+    if any(not 0 < int(value) <= 9_223_372_036_854_775_807 for value in ids):
+        raise ValueError
+except ValueError:
+    raise SystemExit(1)
+PY
+}
+
+config_value() {
+	local key="$1" line=""
+	if [[ -r "$ENV_FILE" ]]; then
+		line="$(grep -m1 -F "${key}=" "$ENV_FILE" || true)"
+	fi
+	printf '%s' "${line#*=}"
+}
+
 cleanup() {
+	local status=$?
 	[[ -z "$ENV_TMP" ]] || rm -f -- "$ENV_TMP"
+	[[ -z "$SITE_TMP" ]] || rm -f -- "$SITE_TMP"
+	[[ -z "$HOOK_TMP" ]] || rm -f -- "$HOOK_TMP"
 	if [[ -n "$TMP_ROOT" && "$TMP_ROOT" == /tmp/iranai-manager.* ]]; then
 		rm -rf -- "$TMP_ROOT"
+	fi
+
+	if ((INSTALL_COMPLETE == 0 && UPGRADE_MODE == 1)); then
+		if [[ -n "$BACKUP_ROOT" && "$BACKUP_ROOT" == /tmp/iranai-manager-upgrade.* ]] && ((BACKUP_READY == 1)); then
+			warn "Upgrade did not complete; restoring the previous manager files and services."
+			systemctl stop "${WEB_SERVICE_NAME}.service" "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
+			rm -rf -- "$INSTALL_DIR"
+			cp -a "$BACKUP_ROOT/install-dir" "$INSTALL_DIR"
+			install -d -o root -g root -m 0755 "$CONFIG_DIR"
+			cp -a "$BACKUP_ROOT/manager.env" "$ENV_FILE"
+			cp -a "$BACKUP_ROOT/manager.service" "$SYSTEMD_UNIT"
+			if [[ -f "$BACKUP_ROOT/manager-web.service" ]]; then
+				cp -a "$BACKUP_ROOT/manager-web.service" "$WEB_SYSTEMD_UNIT"
+			else
+				rm -f -- "$WEB_SYSTEMD_UNIT"
+			fi
+			if [[ -f "$BACKUP_ROOT/nginx-site" ]]; then
+				install -d -o root -g root -m 0755 "$(dirname -- "$NGINX_SITE")"
+				cp -a "$BACKUP_ROOT/nginx-site" "$NGINX_SITE"
+			else
+				rm -f -- "$NGINX_SITE"
+			fi
+			if [[ -L "$BACKUP_ROOT/nginx-enabled" ]]; then
+				install -d -o root -g root -m 0755 "$(dirname -- "$NGINX_ENABLED")"
+				cp -a "$BACKUP_ROOT/nginx-enabled" "$NGINX_ENABLED"
+			else
+				rm -f -- "$NGINX_ENABLED"
+			fi
+			systemctl daemon-reload >/dev/null 2>&1 || true
+			if have nginx && nginx -t >/dev/null 2>&1; then
+				systemctl reload nginx >/dev/null 2>&1 || true
+			fi
+			if ((OLD_BOT_ACTIVE == 1)); then systemctl start "${SERVICE_NAME}.service" >/dev/null 2>&1 || true; fi
+			if ((OLD_WEB_ACTIVE == 1)); then systemctl start "${WEB_SERVICE_NAME}.service" >/dev/null 2>&1 || true; fi
+		elif ((SITE_CREATED == 1 && ORIGINAL_SITE_EXISTS == 0)); then
+			# The temporary ACME vhost was the only change; the old bot was never stopped.
+			rm -f -- "$NGINX_ENABLED" "$NGINX_SITE"
+			if have nginx && nginx -t >/dev/null 2>&1; then
+				systemctl reload nginx >/dev/null 2>&1 || true
+			fi
+		fi
+	elif ((INSTALL_COMPLETE == 0)); then
+		if ((BOT_UNIT_CREATED == 1 || WEB_UNIT_CREATED == 1)); then
+			systemctl disable --now "${WEB_SERVICE_NAME}.service" "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
+		fi
+		((BOT_UNIT_CREATED == 0)) || rm -f -- "$SYSTEMD_UNIT"
+		((WEB_UNIT_CREATED == 0)) || rm -f -- "$WEB_SYSTEMD_UNIT"
+		systemctl daemon-reload >/dev/null 2>&1 || true
+		if ((USER_CREATED == 1)); then userdel "$SERVICE_USER" >/dev/null 2>&1 || true; fi
+		((STATE_CREATED == 0)) || rm -rf -- "$STATE_DIR"
+		((INSTALL_DIR_CREATED == 0)) || rm -rf -- "$INSTALL_DIR"
+		if ((CONFIG_DIR_CREATED == 1)); then rm -rf -- "$CONFIG_DIR"; fi
+		if ((SITE_CREATED == 1)); then
+			rm -f -- "$NGINX_ENABLED" "$NGINX_SITE"
+			if have nginx && nginx -t >/dev/null 2>&1; then
+				systemctl reload nginx >/dev/null 2>&1 || true
+			fi
+		fi
+	fi
+
+	if ((INSTALL_COMPLETE == 0 && RENEW_HOOK_CREATED == 1)); then
+		rm -f -- "$RENEWAL_HOOK"
+	fi
+	if [[ -n "$BACKUP_ROOT" && "$BACKUP_ROOT" == /tmp/iranai-manager-upgrade.* ]]; then
+		rm -rf -- "$BACKUP_ROOT"
+	fi
+	if ((status != 0 && INSTALL_COMPLETE == 0)); then
+		warn "Installation was not completed. DNS and firewall changes (if any) may need to be checked manually."
 	fi
 }
 trap cleanup EXIT
 
-read_secret "Dedicated Manager Bot token from @BotFather (hidden): " BOT_TOKEN
-[[ "$BOT_TOKEN" =~ ^[0-9]{5,}:[A-Za-z0-9_-]{20,}$ ]] || die "Bot token format looks invalid."
-read_value "Your Telegram numeric user ID (additional admins comma-separated): " ADMIN_IDS
-[[ "$ADMIN_IDS" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || die "Enter positive numeric IDs separated by commas, without spaces."
-read_value "Free beta length in days [0 = no expiry during testing]: " BETA_DAYS
-BETA_DAYS="${BETA_DAYS:-0}"
-[[ "$BETA_DAYS" =~ ^[0-9]{1,5}$ ]] || die "BETA_DAYS must be a number from 0 to 36500."
-((10#$BETA_DAYS <= 36500)) || die "BETA_DAYS must be between 0 and 36500."
+# Detect a complete prior manager install so upgrades preserve its token, IDs, and database.
+if [[ -e "$NGINX_SITE" ]]; then ORIGINAL_SITE_EXISTS=1; fi
+existing_any=0
+for path in "$INSTALL_DIR" "$STATE_DIR" "$CONFIG_DIR" "$ENV_FILE" "$SYSTEMD_UNIT" "$WEB_SYSTEMD_UNIT" "$NGINX_SITE" "$NGINX_ENABLED"; do
+	if [[ -e "$path" || -L "$path" ]]; then existing_any=1; fi
+done
+service_user_exists=0
+if id -u "$SERVICE_USER" >/dev/null 2>&1; then service_user_exists=1; fi
+if ((existing_any == 1)); then
+	if [[ -d "$INSTALL_DIR" && -d "$STATE_DIR" && -d "$CONFIG_DIR" && -f "$ENV_FILE" && -f "$SYSTEMD_UNIT" ]] && ((service_user_exists == 1)); then
+		UPGRADE_MODE=1
+	else
+		die "A partial or unrecognized manager installation already exists. Inspect $INSTALL_DIR, $CONFIG_DIR, and systemd before continuing."
+	fi
+fi
 
-printf '\nThis will install a Telegram polling bot (no inbound port/domain required):\n'
-printf '  Service: %s.service\n  Files:   %s\n  State:   %s\n  Beta:    %s days\n\n' \
-	"$SERVICE_NAME" "$INSTALL_DIR" "$STATE_DIR" "$BETA_DAYS"
+if ((UPGRADE_MODE == 1)); then
+	BOT_TOKEN="$(config_value MANAGER_BOT_TOKEN)"
+	ADMIN_IDS="$(config_value MANAGER_ADMIN_IDS)"
+	BETA_DAYS="$(config_value BETA_DAYS)"
+	[[ "$BOT_TOKEN" =~ ^[0-9]{5,}:[A-Za-z0-9_-]{20,}$ ]] || die "Existing MANAGER_BOT_TOKEN is missing or invalid; inspect $ENV_FILE."
+	[[ "$ADMIN_IDS" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] && valid_admin_ids "$ADMIN_IDS" || die "Existing MANAGER_ADMIN_IDS is missing or invalid; inspect $ENV_FILE."
+	BETA_DAYS="${BETA_DAYS:-0}"
+	[[ "$BETA_DAYS" =~ ^[0-9]{1,5}$ ]] && ((10#$BETA_DAYS <= 36500)) || die "Existing BETA_DAYS is malformed; inspect $ENV_FILE."
+	old_url="$(config_value MINI_APP_URL)"
+	if [[ -n "$old_url" ]]; then
+		[[ "$old_url" == https://* ]] || die "Existing MINI_APP_URL is malformed; inspect $ENV_FILE."
+		EXISTING_APP_DOMAIN="${old_url#https://}"
+		EXISTING_APP_DOMAIN="${EXISTING_APP_DOMAIN%/}"
+		valid_domain "$EXISTING_APP_DOMAIN" || die "Existing MINI_APP_URL is not a supported public subdomain."
+		[[ -f "$NGINX_SITE" && -L "$NGINX_ENABLED" && -f "$WEB_SYSTEMD_UNIT" ]] || die "Existing Mini App configuration is incomplete; inspect its Nginx and systemd files."
+	elif [[ -e "$NGINX_SITE" || -e "$NGINX_ENABLED" || -e "$WEB_SYSTEMD_UNIT" ]]; then
+		die "Mini App files exist but MINI_APP_URL is not configured; inspect the existing installation before upgrading."
+	fi
+	if systemctl is-active --quiet "${SERVICE_NAME}.service"; then OLD_BOT_ACTIVE=1; fi
+	if systemctl is-active --quiet "${WEB_SERVICE_NAME}.service"; then OLD_WEB_ACTIVE=1; fi
+	info "Existing manager detected. Bot token, admin IDs, database, and beta settings will be preserved."
+else
+	read_secret "Dedicated Manager Bot token from @BotFather (hidden): " BOT_TOKEN
+	[[ "$BOT_TOKEN" =~ ^[0-9]{5,}:[A-Za-z0-9_-]{20,}$ ]] || die "Bot token format looks invalid."
+	read_value "Your Telegram numeric user ID (additional admins comma-separated): " ADMIN_IDS
+	[[ "$ADMIN_IDS" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] && valid_admin_ids "$ADMIN_IDS" || die "Enter positive 64-bit numeric IDs separated by commas, without spaces."
+	read_value "Free beta length in days [0 = no expiry during testing]: " BETA_DAYS
+	BETA_DAYS="${BETA_DAYS:-0}"
+	[[ "$BETA_DAYS" =~ ^[0-9]{1,5}$ ]] || die "BETA_DAYS must be a number from 0 to 36500."
+	((10#$BETA_DAYS <= 36500)) || die "BETA_DAYS must be between 0 and 36500."
+fi
+
+if ((UPGRADE_MODE == 1)) && [[ -n "$EXISTING_APP_DOMAIN" ]]; then
+	read_value "Public Mini App subdomain [${EXISTING_APP_DOMAIN}]: " APP_DOMAIN
+	APP_DOMAIN="${APP_DOMAIN:-$EXISTING_APP_DOMAIN}"
+	[[ "$APP_DOMAIN" == "$EXISTING_APP_DOMAIN" ]] || die "Changing the hostname of an existing Mini App is not an in-place operation; keep $EXISTING_APP_DOMAIN for this upgrade."
+else
+	read_value "Public Mini App subdomain (for example panel.example.com): " APP_DOMAIN
+fi
+APP_DOMAIN="${APP_DOMAIN,,}"
+valid_domain "$APP_DOMAIN" || die "Enter a valid ASCII subdomain with at least three labels, such as panel.example.com."
+
+read_value "Email for Let's Encrypt certificate notices (optional; blank to skip): " TLS_EMAIL
+if [[ -n "$TLS_EMAIL" && ! "$TLS_EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$ ]]; then
+	die "Enter a valid email address or leave it blank."
+fi
+
+printf '\nThe installer needs a public DNS A/AAAA record for %s pointing to this server.\n' "$APP_DOMAIN"
+printf 'DNS records are not created or changed by this script. Let\x27s Encrypt needs inbound HTTP (port 80); visitors need HTTPS (port 443).\n'
+printf 'Nginx, Certbot, a localhost-only Mini App backend, and both manager services will be configured.\n\n'
 read_value "Continue? [y/N]: " answer
 [[ "$answer" =~ ^([Yy]|[Yy][Ee][Ss])$ ]] || die "Cancelled; no installation changes were made."
 
+if ! getent ahosts "$APP_DOMAIN" >/dev/null 2>&1; then
+	die "$APP_DOMAIN does not resolve yet. Add the DNS A/AAAA record, wait for propagation, and rerun the installer."
+fi
+
+if ((UPGRADE_MODE == 0)); then
+	for path in "$INSTALL_DIR" "$STATE_DIR" "$ENV_FILE" "$SYSTEMD_UNIT" "$WEB_SYSTEMD_UNIT" "$NGINX_SITE" "$NGINX_ENABLED"; do
+		[[ ! -e "$path" && ! -L "$path" ]] || die "$path already exists; refusing to overwrite it."
+	done
+	((service_user_exists == 0)) || die "System user '$SERVICE_USER' already exists; inspect the existing installation first."
+fi
+
+# A complete pre-existing manager vhost may only be reused for its own hostname.
+if ((UPGRADE_MODE == 1)) && [[ -n "$EXISTING_APP_DOMAIN" ]]; then
+	[[ "$APP_DOMAIN" == "$EXISTING_APP_DOMAIN" ]] || die "The existing Mini App hostname must remain unchanged during an in-place upgrade."
+fi
+
 export DEBIAN_FRONTEND=noninteractive
+info "Installing Python, Nginx, and Certbot..."
 apt-get update
-apt-get install -y --no-install-recommends ca-certificates git python3
-python3 - <<'PY' || die "Python 3.10 or newer is required."
-import sys
-if sys.version_info < (3, 10):
-    raise SystemExit(1)
-PY
+apt-get install -y --no-install-recommends ca-certificates git python3 nginx certbot
 
 if [[ -z "$SOURCE_DIR" ]]; then
 	TMP_ROOT="$(mktemp -d /tmp/iranai-manager.XXXXXX)"
-	info "Fetching the manager bot from $REPO_URL (ref: $REF)..."
+	info "Fetching manager and Mini App source from $REPO_URL (ref: $REF)..."
 	git clone --depth 1 --filter=blob:none --sparse --branch "$REF" "$REPO_URL" "$TMP_ROOT/repo"
 	git -C "$TMP_ROOT/repo" sparse-checkout set deploy/ultroid-manager
 	SOURCE_DIR="$TMP_ROOT/repo/deploy/ultroid-manager"
 fi
-[[ -f "$SOURCE_DIR/manager_bot.py" ]] || die "Manager bot source was not found."
+for required in manager_bot.py web_server.py web/index.html web/app.js web/style.css; do
+	[[ -f "$SOURCE_DIR/$required" ]] || die "Required manager file is missing: $SOURCE_DIR/$required"
+done
 
-info "Creating the isolated service account and files..."
-useradd --system --create-home --home-dir "$STATE_DIR" --shell /usr/sbin/nologin --user-group "$SERVICE_USER"
-install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 "$STATE_DIR"
-install -d -o root -g root -m 0755 "$INSTALL_DIR"
+systemctl enable nginx
+if ! systemctl is-active --quiet nginx; then
+	systemctl start nginx
+fi
+if have ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
+	info "UFW is active; allowing HTTP-01 validation and HTTPS on ports 80 and 443."
+	ufw allow 80/tcp comment 'Ultroid Manager HTTP and ACME'
+	ufw allow 443/tcp comment 'Ultroid Manager HTTPS'
+fi
+if have firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
+	info "Firewalld is active; allowing HTTP and HTTPS services."
+	firewall-cmd --permanent --add-service=http
+	firewall-cmd --permanent --add-service=https
+	firewall-cmd --reload
+fi
+
+# Refuse to take over a hostname already configured by another Nginx site.
+python3 - "$APP_DOMAIN" "$NGINX_SITE" <<'PY' || die "The selected hostname is already claimed by another Nginx server block."
+from pathlib import Path
+import re
+import sys
+
+domain = sys.argv[1].lower()
+own_site = Path(sys.argv[2])
+root = Path('/etc/nginx')
+
+def overlaps(name: str) -> bool:
+    name = name.lower().rstrip('.')
+    if name == domain:
+        return True
+    if name.startswith('*.') and domain.endswith(name[1:]):
+        return True
+    if name.startswith('.') and (domain == name[1:] or domain.endswith(name)):
+        return True
+    return name.startswith('~') and domain in name
+
+for path in root.rglob('*'):
+    try:
+        if not path.is_file() or path.resolve() == own_site.resolve():
+            continue
+        if path.suffix not in {'.conf', ''}:
+            continue
+        content = path.read_text(encoding='utf-8', errors='ignore')
+    except (OSError, RuntimeError):
+        continue
+    for line in content.splitlines():
+        match = re.match(r'\s*server_name\s+([^;]+);', line)
+        if match and any(overlaps(item) for item in match.group(1).split()):
+            print(f'{path}: {match.group(1)}', file=sys.stderr)
+            raise SystemExit(1)
+PY
+
+install -d -o root -g root -m 0755 "$ACME_ROOT"
+if [[ ! -e "$NGINX_SITE" ]]; then
+	SITE_TMP="$(mktemp /etc/nginx/sites-available/ultroid-manager.XXXXXX)"
+	cat >"$SITE_TMP" <<NGINX
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $APP_DOMAIN;
+    access_log off;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root $ACME_ROOT;
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+    location / { return 404; }
+}
+NGINX
+	chmod 0644 "$SITE_TMP"
+	mv -- "$SITE_TMP" "$NGINX_SITE"
+	SITE_TMP=""
+	SITE_CREATED=1
+	ln -s "$NGINX_SITE" "$NGINX_ENABLED"
+elif [[ ! -L "$NGINX_ENABLED" ]]; then
+	die "$NGINX_ENABLED exists but is not the manager's enabled-site symlink."
+fi
+nginx -t
+systemctl reload nginx
+
+CERTBOT_ARGS=(certonly --webroot --webroot-path "$ACME_ROOT" --cert-name "$APP_DOMAIN" -d "$APP_DOMAIN" --non-interactive --agree-tos --keep-until-expiring)
+if [[ -n "$TLS_EMAIL" ]]; then
+	CERTBOT_ARGS+=(--email "$TLS_EMAIL")
+else
+	CERTBOT_ARGS+=(--register-unsafely-without-email)
+fi
+info "Requesting or renewing the HTTPS certificate for $APP_DOMAIN..."
+certbot "${CERTBOT_ARGS[@]}"
+[[ -r "/etc/letsencrypt/live/$APP_DOMAIN/fullchain.pem" && -r "/etc/letsencrypt/live/$APP_DOMAIN/privkey.pem" ]] || die "Let's Encrypt did not create the expected certificate files."
+
+if ((UPGRADE_MODE == 1)); then
+	BACKUP_ROOT="$(mktemp -d /tmp/iranai-manager-upgrade.XXXXXX)"
+	cp -a "$INSTALL_DIR" "$BACKUP_ROOT/install-dir"
+	cp -a "$ENV_FILE" "$BACKUP_ROOT/manager.env"
+	cp -a "$SYSTEMD_UNIT" "$BACKUP_ROOT/manager.service"
+	[[ ! -f "$WEB_SYSTEMD_UNIT" ]] || cp -a "$WEB_SYSTEMD_UNIT" "$BACKUP_ROOT/manager-web.service"
+	if ((ORIGINAL_SITE_EXISTS == 1)); then
+		cp -a "$NGINX_SITE" "$BACKUP_ROOT/nginx-site"
+		cp -a "$NGINX_ENABLED" "$BACKUP_ROOT/nginx-enabled"
+	fi
+	BACKUP_READY=1
+	systemctl stop "${WEB_SERVICE_NAME}.service" "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
+else
+	useradd --system --create-home --home-dir "$STATE_DIR" --shell /usr/sbin/nologin --user-group "$SERVICE_USER"
+	USER_CREATED=1
+	STATE_CREATED=1
+	install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 "$STATE_DIR"
+	install -d -o root -g root -m 0755 "$INSTALL_DIR"
+	INSTALL_DIR_CREATED=1
+	install -d -o root -g "$SERVICE_USER" -m 0750 "$CONFIG_DIR"
+	CONFIG_DIR_CREATED=1
+fi
+
+info "Installing the manager bot and Mini App files..."
 install -o root -g root -m 0644 "$SOURCE_DIR/manager_bot.py" "$INSTALL_DIR/manager_bot.py"
-install -d -o root -g "$SERVICE_USER" -m 0750 "$CONFIG_DIR"
+install -o root -g root -m 0644 "$SOURCE_DIR/web_server.py" "$INSTALL_DIR/web_server.py"
+install -d -o root -g root -m 0755 "$INSTALL_DIR/web"
+for asset in index.html app.js style.css; do
+	install -o root -g root -m 0644 "$SOURCE_DIR/web/$asset" "$INSTALL_DIR/web/$asset"
+done
+
 ENV_TMP="$(mktemp "$CONFIG_DIR/manager.env.XXXXXX")"
-{
-	printf 'MANAGER_BOT_TOKEN=%s\n' "$BOT_TOKEN"
-	printf 'MANAGER_ADMIN_IDS=%s\n' "$ADMIN_IDS"
-	printf 'MANAGER_DB_PATH=%s/manager.sqlite3\n' "$STATE_DIR"
-	printf 'BETA_ENABLED=true\nBETA_DAYS=%s\nPOLL_TIMEOUT=25\n' "$BETA_DAYS"
-} >"$ENV_TMP"
+if ((UPGRADE_MODE == 1)); then
+	awk -v mini_url="https://$APP_DOMAIN" '
+		BEGIN { found = 0 }
+		/^MINI_APP_URL=/ {
+			if (!found) print "MINI_APP_URL=" mini_url
+			found = 1
+			next
+		}
+		{ print }
+		END { if (!found) print "MINI_APP_URL=" mini_url }
+	' "$ENV_FILE" >"$ENV_TMP"
+else
+	{
+		printf 'MANAGER_BOT_TOKEN=%s\n' "$BOT_TOKEN"
+		printf 'MANAGER_ADMIN_IDS=%s\n' "$ADMIN_IDS"
+		printf 'MANAGER_DB_PATH=%s/manager.sqlite3\n' "$STATE_DIR"
+		printf 'BETA_ENABLED=true\nBETA_DAYS=%s\nPOLL_TIMEOUT=25\n' "$BETA_DAYS"
+		printf 'MINI_APP_URL=https://%s\n' "$APP_DOMAIN"
+	} >"$ENV_TMP"
+fi
 chown "root:$SERVICE_USER" "$ENV_TMP"
 chmod 0640 "$ENV_TMP"
 mv -- "$ENV_TMP" "$ENV_FILE"
 ENV_TMP=""
 
+if ((UPGRADE_MODE == 0)); then BOT_UNIT_CREATED=1; fi
 cat >"$SYSTEMD_UNIT" <<UNIT
 [Unit]
 Description=Ultroid Free Beta Manager Bot
@@ -191,19 +524,144 @@ WantedBy=multi-user.target
 UNIT
 chmod 0644 "$SYSTEMD_UNIT"
 
+if ((UPGRADE_MODE == 0)); then WEB_UNIT_CREATED=1; fi
+cat >"$WEB_SYSTEMD_UNIT" <<UNIT
+[Unit]
+Description=Ultroid Manager Telegram Mini App backend
+After=network-online.target ultroid-manager.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$SERVICE_USER
+Group=$SERVICE_USER
+WorkingDirectory=$INSTALL_DIR
+EnvironmentFile=$ENV_FILE
+Environment=PYTHONUNBUFFERED=1
+Environment=WEB_BIND=127.0.0.1
+Environment=WEB_PORT=$WEB_PORT
+ExecStart=/usr/bin/python3 $INSTALL_DIR/web_server.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=$STATE_DIR
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+chmod 0644 "$WEB_SYSTEMD_UNIT"
+
+SITE_TMP="$(mktemp /etc/nginx/sites-available/ultroid-manager.XXXXXX)"
+cat >"$SITE_TMP" <<NGINX
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $APP_DOMAIN;
+    access_log off;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root $ACME_ROOT;
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+    location / { return 301 https://\$host\$request_uri; }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name $APP_DOMAIN;
+    access_log off;
+
+    ssl_certificate /etc/letsencrypt/live/$APP_DOMAIN/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$APP_DOMAIN/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:ultroid_manager_tls:10m;
+    ssl_session_timeout 1d;
+    server_tokens off;
+    client_max_body_size 16k;
+
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    location / {
+        proxy_pass http://127.0.0.1:$WEB_PORT;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 30s;
+        proxy_send_timeout 30s;
+    }
+}
+NGINX
+chmod 0644 "$SITE_TMP"
+mv -- "$SITE_TMP" "$NGINX_SITE"
+SITE_TMP=""
+SITE_CREATED=1
+nginx -t
+
 systemctl daemon-reload
-systemctl enable --now "${SERVICE_NAME}.service"
+systemctl enable --now "${SERVICE_NAME}.service" "${WEB_SERVICE_NAME}.service"
 sleep 2
 if ! systemctl is-active --quiet "${SERVICE_NAME}.service"; then
 	journalctl -u "${SERVICE_NAME}.service" --no-pager -n 40 >&2 || true
 	die "Manager bot did not start. Check the BotFather token, webhook status, and service log."
 fi
+if ! systemctl is-active --quiet "${WEB_SERVICE_NAME}.service"; then
+	journalctl -u "${WEB_SERVICE_NAME}.service" --no-pager -n 40 >&2 || true
+	die "Mini App backend did not start. Check its service log."
+fi
+python3 - <<PY || die "Mini App backend health check failed on localhost:$WEB_PORT."
+import urllib.request
+with urllib.request.urlopen('http://127.0.0.1:$WEB_PORT/healthz', timeout=3) as response:
+    if response.status != 200:
+        raise SystemExit(1)
+PY
+systemctl reload nginx
+install -d -o root -g root -m 0755 "$RENEWAL_HOOK_DIR"
+if [[ -e "$RENEWAL_HOOK" || -L "$RENEWAL_HOOK" ]]; then
+	[[ -f "$RENEWAL_HOOK" && ! -L "$RENEWAL_HOOK" ]] || die "Unexpected Certbot deploy hook exists at $RENEWAL_HOOK."
+	grep -Fq '/usr/bin/systemctl reload nginx' "$RENEWAL_HOOK" || die "A different hook already exists at $RENEWAL_HOOK; inspect it before continuing."
+else
+	HOOK_TMP="$(mktemp "${RENEWAL_HOOK_DIR}/ultroid-manager-reload-nginx.XXXXXX")"
+	cat >"$HOOK_TMP" <<'HOOK'
+#!/bin/sh
+exec /usr/bin/systemctl reload nginx
+HOOK
+	chmod 0750 "$HOOK_TMP"
+	mv -- "$HOOK_TMP" "$RENEWAL_HOOK"
+	HOOK_TMP=""
+	RENEW_HOOK_CREATED=1
+fi
+systemctl enable --now certbot.timer
 
 unset BOT_TOKEN
-printf '\nManager bot is active.\n'
-printf '  Status: sudo systemctl status %s\n' "$SERVICE_NAME"
-printf '  Logs:   sudo journalctl -u %s -f\n' "$SERVICE_NAME"
-printf '  Config: sudoedit %s\n' "$ENV_FILE"
-printf '  Admin commands: /admin, /stats, /users, /grant, /revoke, /beta on|off\n'
-printf '  User commands: /start, /trial, /status, /id, /help\n'
-printf 'This beta manager does not yet provision customer UserBot instances or include a Mini App.\n'
+INSTALL_COMPLETE=1
+printf '\nUltroid Manager and Mini App are active.\n'
+printf '  Mini App: https://%s\n' "$APP_DOMAIN"
+printf '  Bot:      sudo systemctl status %s\n' "$SERVICE_NAME"
+printf '  Web:      sudo systemctl status %s\n' "$WEB_SERVICE_NAME"
+printf '  Logs:     sudo journalctl -u %s -u %s -f\n' "$SERVICE_NAME" "$WEB_SERVICE_NAME"
+printf '  Config:   sudoedit %s\n' "$ENV_FILE"
+printf '  Nginx:    sudo nginx -t && sudo systemctl reload nginx\n'
+printf '  TLS:      automatic renewal is enabled by certbot.timer\n'
+printf '  Admin:    /admin, /stats, /users, /grant, /revoke, /beta on|off and the persistent keyboard\n'
+printf '  Users:    /start, /trial, /status, /id, /help and the persistent keyboard\n'
+printf 'Customer sessions, passwords, login codes, and BotFather tokens are not collected.\n'
+printf 'The beta manager does not yet provision or run customer UserBot instances.\n'
