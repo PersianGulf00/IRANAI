@@ -1,7 +1,19 @@
-# دانلودهای موقت از گوگل درایو (زیپ‌های سنگین، داخل گیت نگه داشته نمی‌شوند)
+# دانلودهای موقت از گوگل درایو (آرشیوها و فایل‌های داده وارد Git نمی‌شوند)
 google_drive/
 
-# سورس Open WebUI 0.14.0 داخل گیت نگه داشته می‌شود (src/open-webui-main/)
+# اسرار و وضعیت محلی (به‌خصوص نشست تلگرام Ultroid)
+.env
+**/.env
+**/*.session
+**/*.session-journal
+**/localdb.json
+**/ultroid.json
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/*.log
+**/logs/
+**/backups/
 
 # متفرقه
 node_modules/
