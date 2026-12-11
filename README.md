@@ -31,6 +31,10 @@ sudo bash /tmp/install-ultroid.sh
 
 نصب‌کننده سورس را به‌صورت sparse از GitHub می‌گیرد، دامنه را فقط برای اطلاع می‌پرسد و DNS/HTTPS یا پورت ورودی را تغییر نمی‌دهد. برای راهنمای کامل، مقادیر لازم و نکات امنیتی: [`docs/ultroid-ubuntu.md`](docs/ultroid-ubuntu.md).
 
+### ربات مدیریت آزمایشی رایگان
+
+یک ربات جداگانه برای ثبت‌نام تست رایگان و مدیریت دسترسی هم آماده شده است؛ این نسخه هنوز UserBot مشتری را نصب نمی‌کند و Mini App/پرداخت ندارد. راهنما: [`docs/ultroid-manager.md`](docs/ultroid-manager.md).
+
 ## ساختار مخزن
 
 ```
@@ -38,22 +42,29 @@ sudo bash /tmp/install-ultroid.sh
 ├── deploy/
 │   ├── install.sh             # نصب‌کننده‌ی تک‌فایلی Open WebUI
 │   ├── env.example            # مرجع متغیرهای محیطی Open WebUI
-│   └── ultroid/
-│       ├── install-ubuntu.sh  # نصب Ultroid + سرویس systemd
-│       └── session_wizard.py  # ورود محلی امن برای ساخت StringSession
+│   ├── ultroid/               # نصب مستقل Ultroid UserBot
+│   │   ├── install-ubuntu.sh  # نصب Ultroid + سرویس systemd
+│   │   └── session_wizard.py  # ورود محلی برای ساخت StringSession
+│   └── ultroid-manager/       # ربات Bot API برای مدیریت تست رایگان
+│       ├── install-ubuntu.sh
+│       └── manager_bot.py
 ├── docs/
 │   ├── install-vps.md         # راهنمای نصب Open WebUI روی VPS و بائوتا
 │   ├── open-webui-review.md   # بررسی سورس Open WebUI
-│   └── ultroid-ubuntu.md      # راهنمای نصب و امنیت Ultroid
+│   ├── ultroid-ubuntu.md      # راهنمای نصب و امنیت Ultroid
+│   └── ultroid-manager.md     # راهنمای ربات مدیریت تست
 └── src/
     ├── open-webui-main/       # سورس Open WebUI 0.14.0
+    │   ├── backend/           # FastAPI + SQLAlchemy + Alembic
+    │   ├── src/               # SvelteKit + Svelte 5 + Tailwind 4
+    │   ├── static/            # assets، pyodide، swagger
+    │   └── crypto/            # کد MLS (Rust → WASM)
     └── ultroid/               # سورس Ultroid UserBot (AGPL-3.0-or-later)
-        ├── backend/           # FastAPI + SQLAlchemy + Alembic (۳۶۰ فایل پایتون)
-        ├── src/               # SvelteKit + Svelte 5 + Tailwind 4 (۸۹۳ کامپوننت)
-        ├── static/            # assets، pyodide، swagger
-        ├── crypto/            # کد MLS برای رمزنگاری سرتاسری کانال‌ها (Rust → WASM)
-        ├── docker-compose*.yaml
-        └── Dockerfile
+        ├── assistant/
+        ├── plugins/
+        ├── pyUltroid/
+        ├── resources/
+        └── strings/
 ```
 
 ## منشأ سورس
